@@ -1,0 +1,9 @@
+node_modules/
+.env
+*.log
+.playwright-mcp/
+dist/
+coverage/
+*.local
+.DS_Store
+Thumbs.db

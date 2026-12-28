@@ -1,0 +1,22 @@
+{
+  "name": "anyharness-in-anybrowser",
+  "version": "0.1.0",
+  "description": "Any harness. Any browser. A vendor-neutral MCP bridge that drives your real, logged-in browser via a persistent Playwright-MCP daemon.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "ahaa-daemon": "./src/daemon.mjs",
+    "ahaa-run": "./src/run.mjs",
+    "ahaa-mcp": "./src/mcp/server.mjs"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.mjs\""
+  },
+  "dependencies": {
+    "@playwright/mcp": "0.0.83",
+    "@modelcontextprotocol/sdk": "^1.32.3"
+  }
+}
