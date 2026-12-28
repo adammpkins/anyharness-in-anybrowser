@@ -143,7 +143,8 @@ That's it. Next session, next harness — same tab.
 never touch your browser. `AHA_POLICY=readonly` allows only the observation
 tools; `interactive` holds every call for a human approval (MCP elicitation,
 or the local endpoint when `AHA_ASK_PORT` is set); `AHA_JOURNAL=path` logs each
-call sanitized. Custom policies are JSON files:
+call sanitized. Per-origin grants in a custom policy auto-approve ask verdicts
+while the browser sits on a trusted origin. Custom policies are JSON files:
 
 ```json
 { "default": "ask", "allow": ["browser_snapshot"], "deny": ["browser_evaluate"] }

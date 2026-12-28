@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- `aha-mcp` per-origin grants: a policy file can carry a top-level `grants`
+  array (`[{ "host": "<exact or *.wildcard>", "allow": ["tool", ...] }]`,
+  entries validated strictly like the rest of the schema) that auto-approves
+  ASK verdicts while the browser sits on a matching origin. Hard blocks (deny
+  list, `urlHosts.block`, `blockedPatterns`) always beat grants. The check is
+  async and fail-closed: it fetches the daemon's new `GET /page-state` and
+  degrades to the normal ask flow on any failure (old daemon 404, no open tab
+  503, unparseable result, network error). Grant approvals journal as
+  `approval: { channel: "grant", outcome: "approved", waitedMs, note: "origin <origin>" }`.
+- Daemon: `GET /page-state` — evaluates
+  `() => ({ url: location.href, title: document.title })` through the
+  serialized call queue and parses the wrapped evaluate result
+  (200 `{ ok, url, origin, title }`; 503 server not alive; 502 no tab or
+  unparseable result). The only daemon change in this release.
+- `scripts/mock-daemon.mjs`: `server.pageState` (null = "no open tab", 503)
+  and `server.supportsPageState` (false = old daemon, 404) test knobs for
+  `GET /page-state`.
+- Tests: `test/grant-proxy.test.mjs` (integration: grant auto-approval +
+  journal channel, origin mismatch fail-closed, wildcard grants, hard block
+  beats grant, old-daemon 404 and no-tab 503 degradation, `default:"ask"` +
+  grant, elicitation alongside grants) plus grants unit cases in
+  `test/policy.test.mjs`.
+- Docs: "Per-origin grants" in capabilities (with the `/page-state` contract),
+  "Trusting a site" example, grant-specific gaps in limitations, README
+  Guardrails line.
 - `aha-mcp` ask mode (human-in-the-loop approvals): a policy verdict can now
   hold a call for a human decision before anything reaches the daemon.
   `AHA_POLICY=interactive` (or `"default": "ask"` / an `"ask"` list in a file

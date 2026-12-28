@@ -9,10 +9,13 @@
 //
 // Trust layer: every tools/call is gated by a static policy (AHA_POLICY)
 // BEFORE it reaches the daemon, and every call is journaled (AHA_JOURNAL)
-// with sanitized arguments. Calls that hit an "ask" verdict are held for a
-// human decision (MCP elicitation, else a local HTTP approval endpoint, else
-// denied — fail closed). See src/mcp/policy.mjs, src/mcp/approval.mjs and
-// src/mcp/journal.mjs.
+// with sanitized arguments. Calls that hit an "ask" verdict are auto-approved
+// when a per-origin grant in the policy covers the browser's current origin
+// (checked live via the daemon's GET /page-state); otherwise they are held
+// for a human decision (MCP elicitation, else a local HTTP approval endpoint,
+// else denied — fail closed). Hard blocks (deny list, blocked hosts, blocked
+// patterns) always beat grants. See src/mcp/policy.mjs, src/mcp/approval.mjs
+// and src/mcp/journal.mjs.
 //
 // Usage: aha-mcp             # or: node src/mcp/server.mjs
 //
@@ -25,8 +28,10 @@
 //   AHA_ASK_TIMEOUT — seconds a held "ask" call waits for a human (default 300)
 //
 // Wire format (must match src/daemon.mjs exactly):
-//   GET  /tools -> bare JSON array of { name, description, inputSchema }
-//   POST /call  -> { ok:true, content[], isError } | { ok:false, error }
+//   GET  /tools       -> bare JSON array of { name, description, inputSchema }
+//   GET  /page-state  -> { ok:true, url, origin, title } | { ok:false, error }
+//                        (404 on a daemon that predates the route: no grant info)
+//   POST /call        -> { ok:true, content[], isError } | { ok:false, error }
 //   content[] items: text parts are PLAIN STRINGS; image parts are objects
 //   { type:"image", data:<base64>, mimeType }. This server wraps the plain
 //   strings as MCP text content objects; image objects pass through as-is.
@@ -38,7 +43,7 @@
 import { Server } from '@modelcontextprotocol/sdk/server';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { resolvePolicy, checkCall, shouldRefetchTools } from './policy.mjs';
+import { resolvePolicy, checkCall, shouldRefetchTools, matchGrant } from './policy.mjs';
 import { createJournal, sanitizeArgs } from './journal.mjs';
 import { createApprover } from './approval.mjs';
 
@@ -151,6 +156,45 @@ function approvalPreview(args) {
   return text.length > 800 ? text.slice(0, 800) + '…' : text;
 }
 
+// Per-origin grant check: ask the daemon where the browser is RIGHT NOW and
+// see whether that origin carries a grant for this tool. Satisfies ASK
+// verdicts only (hard blocks already ran inside checkCall), and fails closed:
+// any page-state problem returns granted:false so the caller falls through to
+// the normal ask flow. Resolves to
+//   { granted: true, origin, ms } | { granted: false, why }
+async function tryGrant(policy, tool) {
+  const startedAt = Date.now();
+  let r;
+  try {
+    r = await fetch(`${BASE}/page-state`, { signal: AbortSignal.timeout(10_000) });
+  } catch (e) {
+    return { granted: false, why: `page-state unavailable (${e.message})` };
+  }
+  if (!r.ok) {
+    // Includes the 404 from a daemon that predates /page-state: an old daemon
+    // means no grant info, so the call degrades to the normal ask path.
+    return { granted: false, why: `page-state unavailable (http ${r.status})` };
+  }
+  let body;
+  try {
+    body = await r.json();
+  } catch {
+    return { granted: false, why: 'page-state unavailable (non-JSON response)' };
+  }
+  if (body?.ok !== true || typeof body.origin !== 'string') {
+    return { granted: false, why: `page-state unavailable (${body?.error ?? 'missing origin'})` };
+  }
+  let hostname;
+  try {
+    hostname = new URL(body.origin).hostname; // .hostname, not .host — no port
+  } catch {
+    return { granted: false, why: `page-state unavailable (bad origin ${JSON.stringify(body.origin)})` };
+  }
+  const m = matchGrant(policy.grants, hostname, tool);
+  if (m.matched) return { granted: true, origin: body.origin, ms: Date.now() - startedAt };
+  return { granted: false, why: `no grant matches origin ${body.origin}` };
+}
+
 // Pass the daemon's tools through verbatim (name, description, inputSchema),
 // re-fetching once the cached list is older than AHA_TOOLS_TTL. A failed
 // refresh keeps the stale list — a transient blip must not break tools/list.
@@ -189,15 +233,30 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   // falls through to the normal forward path.
   let approval = null; // { channel, outcome, waitedMs, note? } — journal field
   if (verdict.ask) {
-    const decision = await approver.requestApproval({ tool: name, preview: approvalPreview(args) });
-    approval = { channel: decision.channel, outcome: decision.outcome, waitedMs: decision.waitedMs };
-    if (decision.note) approval.note = decision.note;
-    if (decision.outcome !== 'approved') {
+    // Per-origin grants: while the browser sits on a granted origin, satisfy
+    // the ask verdict without prompting a human. Grants can never loosen a
+    // hard block (deny list, blocked hosts, blocked patterns all fired above
+    // in checkCall), and any page-state failure leaves approval null so the
+    // call falls through to the approver below — fail closed.
+    if (policy.grants?.length) {
+      const g = await tryGrant(policy, name);
+      if (g.granted) {
+        approval = { channel: 'grant', outcome: 'approved', waitedMs: g.ms, note: 'origin ' + g.origin };
+      } else {
+        console.error(`[aha-mcp] grant check for ${name}: ${g.why}`);
+      }
+    }
+    if (!approval) {
+      const decision = await approver.requestApproval({ tool: name, preview: approvalPreview(args) });
+      approval = { channel: decision.channel, outcome: decision.outcome, waitedMs: decision.waitedMs };
+      if (decision.note) approval.note = decision.note;
+    }
+    if (approval.outcome !== 'approved') {
       journal.record({
         ts: new Date().toISOString(),
         tool: name,
         ok: false,
-        denied: `approval ${decision.outcome}`,
+        denied: `approval ${approval.outcome}`,
         approval,
         ms: 0,
         args: sanitizeArgs(args ?? {}),
@@ -206,7 +265,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         content: [
           {
             type: 'text',
-            text: `aha-mcp approval: ${name} not approved (${decision.outcome}${decision.note ? ': ' + decision.note : ''})`,
+            text: `aha-mcp approval: ${name} not approved (${approval.outcome}${approval.note ? ': ' + approval.note : ''})`,
           },
         ],
         isError: true,

@@ -154,9 +154,64 @@ waitedMs, note? }` in the journal, and a non-approved call comes back as
 `aha-mcp approval: <tool> not approved (<outcome>)`. Unapproved calls never reach
 the daemon. See [examples.md](examples.md#approving-calls) for the workflow.
 
+### Per-origin grants
+
+Static rules answer "is this call allowed?" Grants answer "is the *browser*
+somewhere we trust right now?" A policy file can carry an optional top-level
+`grants` array:
+
+```json
+{
+  "default": "allow",
+  "ask": ["browser_click", "browser_type"],
+  "grants": [
+    { "host": "app.example", "allow": ["browser_click", "browser_type"] },
+    { "host": "*.trusted.com", "allow": ["browser_navigate"] }
+  ]
+}
+```
+
+Each entry has exactly two keys: `host` — an exact host, or `*.host` for the base
+host **and** any subdomain (same wildcard semantics as `urlHosts`) — and `allow`,
+a non-empty list of tool names. Validation matches the rest of the schema: unknown
+keys, empty hosts, and empty `allow` lists fail at startup with a message naming
+the problem. Presets (`full`/`readonly`/`interactive`) carry no grants.
+
+Decision semantics:
+
+- **Grants satisfy ASK verdicts only.** When a call lands on *ask* and the policy
+  has grants, the proxy first checks the browser's live origin; if it matches a
+  grant that lists the tool, the call is auto-approved without prompting a human.
+  Hard blocks (deny list, `urlHosts.block`, `blockedPatterns`) fire inside the
+  static check, *before* the grant check is reached — a grant can never loosen
+  something the policy forbids.
+- **Checked against the LIVE page, fail-closed.** The match runs against the
+  hostname the daemon reports for its active tab — not against URLs in the call
+  arguments. Any failure (daemon predates `/page-state`, no open tab, unparseable
+  result, network error) means "no grant info": the call falls through to the
+  normal ask flow — elicitation, HTTP endpoint, or fail closed. Grants degrade
+  silently; they never block a call on their own.
+- **Journal records the grant.** Auto-approved calls take the normal ask-path
+  journal line with `approval.channel === "grant"` and a note carrying the origin:
+  `"note": "origin https://app.example"`.
+
+Daemon side: `GET /page-state` answers where the browser is right now:
+
+```
+GET /page-state -> 200 { ok:true, url, origin, title }
+                | 503 { ok:false, error:"mcp server not alive" }
+                | 502 { ok:false, error:<truncated evaluate output> }
+```
+
+It evaluates `() => ({ url: location.href, title: document.title })` through the
+daemon's serialized call queue (one shared page — never parallel with tool calls)
+and parses the wrapped evaluate result (`title` may be null when absent). Daemons
+that predate the route answer 404, which the proxy treats as "no grant info" —
+grants stay inactive until the daemon is restarted.
+
 Enforcement lives in the MCP proxy only: `aha-run` talks to the daemon directly and
 deliberately bypasses the policy (it's a human-driven tool, like curl). What this
 does **not** cover yet — whole-call approvals only, elicitation-capable clients for
-the native channel, loopback-only approval transport, no DOM-level heuristics, no
-per-site grants keyed on the current tab's origin — is listed in
-[limitations.md](limitations.md#not-yet).
+the native channel, loopback-only approval transport, no DOM-level heuristics, and
+the narrow edges of per-origin grants (check-time snapshot, ask verdicts only) — is
+listed in [limitations.md](limitations.md#not-yet).

@@ -77,10 +77,10 @@ Lessons from actually driving a real Chrome through the extension:
 The trust layer (policy gating + journal in `aha-mcp`) is deliberately simple and
 static. What it does **not** do — and what would have to be built for each:
 
-- **Approvals are whole-call, one decision at a time.** Ask mode holds a call and
-  asks a human to approve or deny *that specific call* — there are no conditional
-  rules ("auto-approve navigations to `app.example`"), no batch decisions, and no
-  remembered grants: the next identical call asks again.
+- **Human approvals are whole-call, one decision at a time.** When a human is
+  actually prompted, they approve or deny *that specific call* — no batch
+  decisions, no remembered choices: the next identical call asks again, unless a
+  per-origin grant (below) already covers it.
 - **The native channel needs an elicitation-capable client.** Harnesses that don't
   advertise form-elicitation support fall back to the local HTTP endpoint (when
   `AHA_ASK_PORT` is set) or fail closed; either way there is no push notification —
@@ -94,10 +94,19 @@ static. What it does **not** do — and what would have to be built for each:
   DOB-shaped fields; guards only see what's *in the tool arguments*. A call that
   types a number into a field labeled "Card number" passes any argument-based guard
   unless the literal value matches a `blockedPattern`.
-- **No per-site grants keyed on the current tab's origin.** URL guards only see URLs
-  passed in tool arguments — they can't tell which page the daemon is actually on.
-  Origin-keyed grants ("allow clicks while on `app.example`, deny elsewhere") need a
-  daemon page-state endpoint reporting the active tab's URL.
+- **Grants reflect the page at check time.** The origin is fetched once, just
+  before the decision; a navigation between the check and the execution isn't
+  covered — the call runs wherever the page ends up by then.
+- **Grants only apply to ask verdicts.** They cannot loosen a deny-list entry, a
+  blocked URL host, or a blocked argument pattern — hard blocks fire before the
+  grant check is even reached.
+- **`/page-state` costs a round-trip.** Each ask-verdict call under a policy with
+  grants pays one serialized browser round-trip for the page state (rare by
+  design — ask verdicts are the exception, and the probe shares the daemon's call
+  queue rather than racing it).
+- **Old daemons need a restart to expose `/page-state`.** A daemon that predates
+  the route answers 404, so grants stay silently inactive (calls fall through to
+  the normal ask flow) until you restart it.
 - **Policy is enforced by the MCP proxy only.** `aha-run` talks straight to the
   daemon's HTTP API and bypasses the policy on purpose — it's a human-driven tool,
   like curl. Anyone who can reach `127.0.0.1:7788` can drive the browser ungated.

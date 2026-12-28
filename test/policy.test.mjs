@@ -14,6 +14,7 @@ import {
   resolvePolicy,
   checkCall,
   shouldRefetchTools,
+  matchGrant,
 } from '../src/mcp/policy.mjs';
 import { sanitizeArgs } from '../src/mcp/journal.mjs';
 import { TINY_PNG_BASE64 } from '../scripts/mock-daemon.mjs';
@@ -278,4 +279,93 @@ test('checkCall: urlHosts.allow restriction applies after allow/default, not to 
   // the URL in the preview) — the allow-list restriction does not pre-empt ask.
   const asked = checkCall(policy, 'browser_click', { url: 'https://other.example/' });
   assert.deepEqual(asked, { ask: true, reason: 'tool requires approval' });
+});
+
+// --- per-origin grants --------------------------------------------------------
+
+test('resolvePolicy: accepts a valid grants array', () => {
+  const file = tmpFile('grants.json', JSON.stringify({
+    default: 'allow',
+    ask: ['browser_click'],
+    grants: [
+      { host: 'good.example', allow: ['browser_click'] },
+      { host: '*.trusted.com', allow: ['browser_navigate'] },
+    ],
+  }));
+  const policy = resolvePolicy({ AHA_POLICY: file });
+  assert.deepEqual(policy.grants, [
+    { host: 'good.example', allow: ['browser_click'] },
+    { host: '*.trusted.com', allow: ['browser_navigate'] },
+  ]);
+});
+
+test('resolvePolicy: rejects malformed grants descriptively', () => {
+  const bad = (doc, re) => {
+    const file = tmpFile('bad-grants.json', JSON.stringify(doc));
+    assert.throws(() => resolvePolicy({ AHA_POLICY: file }), re);
+  };
+  bad({ grants: 'nope' }, /"grants" must be an array/);
+  bad({ grants: [{ allow: ['x'] }] }, /grants\[0\]\.host must be a non-empty string/);
+  bad({ grants: [{ host: '', allow: ['x'] }] }, /grants\[0\]\.host must be a non-empty string/);
+  bad({ grants: [{ host: 'a.b', allow: ['x'], extra: 1 }] }, /grants\[0\] has unknown key\(s\): extra/);
+  bad({ grants: [{ host: 'a.b', allow: [] }] }, /grants\[0\]\.allow must be a non-empty array of non-empty strings/);
+  bad({ grants: [{ host: 'a.b', allow: ['x', 42] }] }, /grants\[0\]\.allow must be a non-empty array of non-empty strings/);
+  bad({ grants: [{ host: 'a.b', allow: [''] }] }, /grants\[0\]\.allow must be a non-empty array of non-empty strings/);
+  bad({ grants: [null] }, /grants\[0\] must be an object/);
+});
+
+test('matchGrant: exact host and tool must both match', () => {
+  const grants = [{ host: 'good.example', allow: ['browser_click', 'browser_type'] }];
+  assert.deepEqual(matchGrant(grants, 'good.example', 'browser_click'), {
+    matched: true,
+    pattern: 'good.example',
+  });
+  assert.deepEqual(matchGrant(grants, 'good.example', 'browser_navigate'), { matched: false });
+  assert.deepEqual(matchGrant(grants, 'other.example', 'browser_click'), { matched: false });
+});
+
+test('matchGrant: wildcard mirrors the urlHosts semantics (base host AND subdomains)', () => {
+  const grants = [{ host: '*.example.com', allow: ['browser_click'] }];
+  // Mirrors hostMatches as used by checkUrlHostsBlock: "*.x" matches the base
+  // host x AND any subdomain (see "urlHosts.block wildcard blocks the base
+  // host and subdomains" above).
+  assert.equal(matchGrant(grants, 'a.b.example.com', 'browser_click').matched, true);
+  assert.equal(matchGrant(grants, 'example.com', 'browser_click').matched, true);
+  assert.equal(matchGrant(grants, 'notexample.com', 'browser_click').matched, false);
+  assert.equal(matchGrant(grants, 'aexample.com', 'browser_click').matched, false);
+});
+
+test('matchGrant: first matching grant wins; empty/absent grants never match', () => {
+  const grants = [
+    { host: 'good.example', allow: ['browser_click'] },
+    { host: 'good.example', allow: ['browser_type'] },
+  ];
+  // Host matches both; only the second allows the tool.
+  assert.deepEqual(matchGrant(grants, 'good.example', 'browser_type'), {
+    matched: true,
+    pattern: 'good.example',
+  });
+  assert.deepEqual(matchGrant([], 'good.example', 'browser_click'), { matched: false });
+  assert.deepEqual(matchGrant(undefined, 'good.example', 'browser_click'), { matched: false });
+});
+
+test('checkCall ignores grants (grant resolution is the proxy\'s job)', () => {
+  const policy = {
+    default: 'allow',
+    ask: ['browser_click'],
+    grants: [{ host: 'good.example', allow: ['browser_click'] }],
+  };
+  // An ask verdict stays an ask verdict — checkCall never consults grants.
+  assert.deepEqual(checkCall(policy, 'browser_click', {}), {
+    ask: true,
+    reason: 'tool requires approval',
+  });
+  // And grants can never loosen a hard block either.
+  const blocked = checkCall(
+    { ...policy, urlHosts: { block: ['evil.example'] } },
+    'browser_click',
+    { url: 'https://evil.example/x' },
+  );
+  assert.equal(blocked.allowed, false);
+  assert.match(blocked.reason, /blocked by policy/);
 });

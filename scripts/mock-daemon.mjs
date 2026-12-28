@@ -5,6 +5,8 @@
 //   GET  /health                  -> { ok, pid }
 //   GET  /stderr?tail=N           -> recent "stderr" text
 //   GET  /tools                   -> bare JSON array of MCP tools
+//   GET  /page-state              -> { ok, url, origin, title } | { ok:false, error }
+//                                    (404 when supportsPageState is false)
 //   POST /call {"name","arguments"} -> { ok, content[], isError } | { ok:false, error }
 // content[] items: text parts are plain strings; image parts are objects
 // { type:"image", data:<base64>, mimeType }.
@@ -106,6 +108,23 @@ export function createMockDaemon() {
       return;
     }
 
+    if (req.method === 'GET' && url.pathname === '/page-state') {
+      if (!server.supportsPageState) {
+        res.writeHead(404, { 'content-type': 'text/plain' });
+        res.end('not found');
+        return;
+      }
+      if (server.pageState === null) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'no open tab' }));
+        return;
+      }
+      const { url: pageUrl, title } = server.pageState;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, url: pageUrl, origin: new URL(pageUrl).origin, title }));
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/call') {
       server.callCount += 1; // every POST /call counts, even malformed ones
       let body = '';
@@ -129,8 +148,16 @@ export function createMockDaemon() {
     res.end('not found');
   });
   // Count of POST /call requests received (tests use this to prove that
-  // policy-denied calls never reach the daemon).
+  // policy-denied calls never reach the daemon). GET /page-state does NOT
+  // count — it is a page-state probe, not a tool call.
   server.callCount = 0;
+  // Test knobs for GET /page-state (set from tests on the returned server):
+  //   pageState         — { url, title } the mock reports; set null to
+  //                        simulate "no open tab" (route answers 503).
+  //   supportsPageState — set false to simulate an OLD daemon without the
+  //                        route (route answers 404).
+  server.pageState = { url: 'https://mock.test/page', title: 'mock page' };
+  server.supportsPageState = true;
   return server;
 }
 

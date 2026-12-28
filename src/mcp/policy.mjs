@@ -18,7 +18,12 @@
 //     "deny": ["tool_name"],                   // explicit deny list (wins over default)
 //     "ask": ["tool_name"],                    // explicit ask list (human approves)
 //     "urlHosts": { "block": ["*.x"], "allow": ["y"] },
-//     "blockedPatterns": [{ "pattern": "<JS regex source>", "reason": "why" }]
+//     "blockedPatterns": [{ "pattern": "<JS regex source>", "reason": "why" }],
+//     "grants": [{ "host": "x.example", "allow": ["tool_name"] }]
+//       // per-origin grants: while the browser sits on a matching origin,
+//       // ASK verdicts for the listed tools are auto-approved (resolved
+//       // asynchronously in server.mjs against the daemon's /page-state —
+//       // never by checkCall, which stays sync and pure)
 //   }
 
 import { readFileSync } from 'node:fs';
@@ -35,7 +40,7 @@ export const READONLY_TOOLS = [
   'browser_page_errors',
 ];
 
-const KNOWN_KEYS = new Set(['default', 'allow', 'deny', 'ask', 'urlHosts', 'blockedPatterns']);
+const KNOWN_KEYS = new Set(['default', 'allow', 'deny', 'ask', 'urlHosts', 'blockedPatterns', 'grants']);
 
 export function resolvePolicy(env) {
   const raw = env.AHA_POLICY;
@@ -66,7 +71,7 @@ function validatePolicyDoc(doc) {
   for (const key of Object.keys(doc)) {
     if (!KNOWN_KEYS.has(key)) {
       throw new Error(
-        `unknown policy key "${key}" (expected: default, allow, deny, ask, urlHosts, blockedPatterns)`,
+        `unknown policy key "${key}" (expected: default, allow, deny, ask, urlHosts, blockedPatterns, grants)`,
       );
     }
   }
@@ -121,6 +126,31 @@ function validatePolicyDoc(doc) {
       return { pattern: entry.pattern, reason: entry.reason };
     });
   }
+  if (doc.grants !== undefined) {
+    if (!Array.isArray(doc.grants)) {
+      throw new Error('policy "grants" must be an array of { host, allow } objects');
+    }
+    policy.grants = doc.grants.map((entry, i) => {
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new Error(`grants[${i}] must be an object with exactly the keys "host" and "allow"`);
+      }
+      const unknown = Object.keys(entry).filter((k) => k !== 'host' && k !== 'allow');
+      if (unknown.length > 0) {
+        throw new Error(`grants[${i}] has unknown key(s): ${unknown.join(', ')}`);
+      }
+      if (typeof entry.host !== 'string' || entry.host === '') {
+        throw new Error(`grants[${i}].host must be a non-empty string`);
+      }
+      if (
+        !Array.isArray(entry.allow) ||
+        entry.allow.length === 0 ||
+        entry.allow.some((v) => typeof v !== 'string' || v === '')
+      ) {
+        throw new Error(`grants[${i}].allow must be a non-empty array of non-empty strings`);
+      }
+      return { host: entry.host, allow: entry.allow };
+    });
+  }
   return policy;
 }
 
@@ -137,11 +167,18 @@ function stringList(value, label) {
  *   1. name on the deny list        -> deny
  *   2. urlHosts.block match         -> deny
  *   3. blockedPatterns match        -> deny
- *   4. name on the ask list         -> ask (human approves)
+ *   4. name on the ask list         -> ask (human approves — or auto-satisfied
+ *                                         by a matching per-origin grant)
  *   5. name on the allow list       -> allow
- *   6. otherwise the default decides-> allow | deny | ask
+ *   6. otherwise the default decides-> allow | deny | ask (an ask verdict may
+ *                                         be auto-satisfied by a grant)
  *   7. urlHosts.allow restriction   -> deny if a URL host is not listed
  *      (only reached when steps 5/6 allowed the call)
+ *
+ * An "ask" verdict from steps 4/6 may be auto-satisfied by a matching
+ * per-origin grant — but grant resolution needs the LIVE page state, so it
+ * happens asynchronously in server.mjs (matchGrant + the daemon's /page-state),
+ * never here. This function stays sync and pure and ignores policy.grants.
  */
 export function checkCall(policy, name, args) {
   if ((policy.deny ?? []).includes(name)) {
@@ -172,6 +209,30 @@ export function checkCall(policy, name, args) {
   const urlAllowDenial = checkUrlHostsAllow(policy.urlHosts, args);
   if (urlAllowDenial) return urlAllowDenial;
   return { allowed: true };
+}
+
+/**
+ * Match a per-origin grant against the browser's current host.
+ *
+ * grants — the validated policy.grants array (may be absent/empty).
+ * host   — hostname (no port) of the page the daemon reports.
+ * tool   — the tool name being considered.
+ *
+ * Returns { matched: true, pattern } for the FIRST grant whose host pattern
+ * matches AND whose allow list contains the tool, else { matched: false }.
+ * Host patterns use the SAME wildcard semantics as urlHosts ("host" exact;
+ * "*.host" the base host and any subdomain). Pure and synchronous — the
+ * caller (server.mjs) fetches the live page state asynchronously.
+ */
+export function matchGrant(grants, host, tool) {
+  if (!Array.isArray(grants)) return { matched: false };
+  const h = String(host ?? '').toLowerCase();
+  for (const grant of grants) {
+    if (grant.allow.includes(tool) && hostMatches(h, grant.host.toLowerCase())) {
+      return { matched: true, pattern: grant.host };
+    }
+  }
+  return { matched: false };
 }
 
 // --- URL host guards ---------------------------------------------------------

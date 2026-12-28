@@ -28,6 +28,7 @@
 //   GET  /health                  -> { ok, pid }
 //   GET  /stderr?tail=4000        -> recent mcp server stderr
 //   GET  /tools                   -> MCP tools/list result
+//   GET  /page-state              -> { ok, url, origin, title } | { ok:false, error }
 //   POST /call {"name","arguments"} -> { ok, content[], isError } | { ok:false, error }
 //
 // content[] items: text parts are plain strings; image parts are passed
@@ -148,6 +149,64 @@ function enqueue(work) {
   return run;
 }
 
+// --- /page-state parsing ------------------------------------------------------
+// playwright-mcp wraps browser_evaluate output in display sections (a
+// convention, not a stable contract): the value sits under "### Result",
+// followed by "### Ran Playwright code". Take the lines between them; when
+// the marker is absent, fall back to the first balanced top-level {...}.
+function extractEvaluateResult(text) {
+  if (typeof text !== 'string') return null;
+  const lines = text.split('\n');
+  const start = lines.findIndex((l) => l.trim() === '### Result');
+  if (start !== -1) {
+    let end = lines.length;
+    for (let i = start + 1; i < lines.length; i++) {
+      if (lines[i].startsWith('### ')) {
+        end = i;
+        break;
+      }
+    }
+    const section = lines.slice(start + 1, end).join('\n').trim();
+    if (section !== '') return section;
+  }
+  const open = text.indexOf('{');
+  if (open === -1) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = open; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return text.slice(open, i + 1);
+    }
+  }
+  return null;
+}
+
+/** Parse an evaluate result into { url, title }; null when unusable. */
+function parseEvaluateResult(text) {
+  const candidate = extractEvaluateResult(text);
+  if (candidate === null) return null;
+  let obj;
+  try {
+    obj = JSON.parse(candidate);
+  } catch {
+    return null;
+  }
+  if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  if (typeof obj.url !== 'string') return null;
+  return { url: obj.url, title: typeof obj.title === 'string' ? obj.title : null };
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
 
@@ -171,6 +230,58 @@ const server = http.createServer((req, res) => {
         const r = await call('tools/list', {});
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify(r?.tools ?? []));
+      } catch (e) {
+        res.writeHead(500, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: e.message }));
+      }
+    })();
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/page-state') {
+    (async () => {
+      try {
+        await initDone;
+        if (!alive) {
+          res.writeHead(503, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'mcp server not alive' }));
+          return;
+        }
+        // Same serialized queue as /call — one shared page, never parallel.
+        const result = await enqueue(() =>
+          call('tools/call', {
+            name: 'browser_evaluate',
+            arguments: { function: '() => ({ url: location.href, title: document.title })' },
+          }),
+        );
+        if (result?.isError) {
+          const text = (result.content ?? []).find((c) => c.type === 'text')?.text ?? '';
+          res.writeHead(502, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: text.slice(0, 300) || 'browser_evaluate failed' }));
+          return;
+        }
+        const firstText = (result?.content ?? []).find((c) => c.type === 'text')?.text;
+        const state = parseEvaluateResult(firstText);
+        if (state === null) {
+          res.writeHead(502, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: 'could not parse page state from evaluate result: ' + String(firstText ?? '').slice(0, 300),
+            }),
+          );
+          return;
+        }
+        let origin;
+        try {
+          origin = new URL(state.url).origin;
+        } catch {
+          res.writeHead(502, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: `unparseable page url ${JSON.stringify(state.url)}` }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, url: state.url, origin, title: state.title }));
       } catch (e) {
         res.writeHead(500, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ error: e.message }));

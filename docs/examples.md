@@ -263,3 +263,57 @@ Notes:
   closed, never open.
 - Approved *and* denied ask-path calls both land in the journal with an
   `approval: { channel, outcome, waitedMs, note? }` field.
+
+### Trusting a site
+
+Scenario: the agent lives on `app.example` all day — clicking, typing, navigating —
+and you'd rather not approve every single call. Grant the origin: while the browser
+sits on a granted host, ask verdicts for the listed tools auto-approve. Anywhere
+else, the human is still asked.
+
+`C:/path/to/policy.json`:
+
+```json
+{
+  "default": "allow",
+  "ask": ["browser_click", "browser_type", "browser_navigate"],
+  "grants": [
+    { "host": "app.example", "allow": ["browser_click", "browser_type", "browser_navigate"] },
+    { "host": "*.trusted.com", "allow": ["browser_click"] }
+  ]
+}
+```
+
+Environment (PowerShell):
+
+```powershell
+$env:AHA_POLICY = "C:/path/to/policy.json"
+$env:AHA_JOURNAL = "C:/path/to/session.jsonl"
+aha-mcp
+```
+
+bash equivalent:
+
+```sh
+export AHA_POLICY="C:/path/to/policy.json"
+export AHA_JOURNAL="C:/path/to/session.jsonl"
+aha-mcp
+```
+
+What you get:
+
+- On a granted origin the call just goes through — no prompt, nothing pending —
+  and the journal line carries the grant:
+
+  ```json
+  {"ts":"2026-12-28T15:12:44.091Z","tool":"browser_click","ok":true,"isError":false,"ms":182,"args":{"ref":"e42"},"approval":{"channel":"grant","outcome":"approved","waitedMs":38,"note":"origin https://app.example"}}
+  ```
+
+- Off the granted origin the normal ask flow applies (elicitation, the
+  `AHA_ASK_PORT` endpoint, or fail closed), and stderr explains why the grant
+  didn't fire: `[aha-mcp] grant check for browser_click: no grant matches origin
+  https://elsewhere.example`.
+- Hard blocks still win everywhere: a `urlHosts.block` hit is denied before any
+  grant is considered, on a trusted origin or not.
+- The daemon must be recent enough to have `GET /page-state`; an older daemon 404s
+  and grants stay silently inactive until it's restarted.
