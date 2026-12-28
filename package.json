@@ -8,9 +8,9 @@
     "node": ">=18"
   },
   "bin": {
-    "ahaa-daemon": "./src/daemon.mjs",
-    "ahaa-run": "./src/run.mjs",
-    "ahaa-mcp": "./src/mcp/server.mjs"
+    "aha-daemon": "./src/daemon.mjs",
+    "aha-run": "./src/run.mjs",
+    "aha-mcp": "./src/mcp/server.mjs"
   },
   "scripts": {
     "test": "node --test \"test/**/*.test.mjs\""
