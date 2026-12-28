@@ -91,3 +91,44 @@ source under `### Ran Playwright code`, and a sentinel literal sitting in that s
 would match on attempt 1 and silently disable the retry loop (the exact bug fixed in
 0.1.0). After the final attempt the last result is printed regardless. A worked example
 lives in [examples.md](examples.md#3-ops-file-scripted-flow-with-retry).
+
+## Trust layer
+
+`aha-mcp` enforces a static policy on every `tools/call` **before** anything is
+forwarded to the daemon — a denied call never touches the browser, and the denial
+comes back as an `isError` result (`aha-mcp policy: <tool> denied — <reason>`).
+The policy comes from `AHA_POLICY`: `full` (default, allow everything), `readonly`,
+or a path to a JSON policy file.
+
+- **Per-tool allow/deny.** `default: "allow" | "deny"` sets the baseline; explicit
+  `allow` and `deny` lists override it per tool (an explicit deny always wins).
+  In `default: "deny"` mode, anything not on the allow list is refused.
+- **`readonly` fail-safe preset.** `default: "deny"` plus an allow list of the five
+  pure-observation tools: `browser_snapshot`, `browser_take_screenshot`,
+  `browser_console_messages`, `browser_network_requests`, `browser_page_errors`.
+  Deliberately conservative — anything not listed is denied; extend via a custom
+  policy file rather than trusting a longer built-in list.
+- **URL host guards.** `urlHosts.block` / `urlHosts.allow` apply to every URL found
+  anywhere in the tool arguments (a recursive walk of all string values). Entries
+  match a host exactly, or — with a `*.` prefix — the base host **and** any
+  subdomain (`*.bank.example` blocks `bank.example` and `sub.bank.example`).
+  Block is checked first; when an allow list is present, hosts not on it are denied.
+- **Argument pattern guards.** `blockedPatterns` is a list of `{ pattern, reason? }`
+  where `pattern` is a JS regex source tested against the JSON-serialized arguments;
+  a match denies the call with `reason` (or a generic message). Handy for keeping
+  card numbers or tokens out of the browser entirely.
+- **Session journal.** With `AHA_JOURNAL=<path>`, every call — allowed *or* denied —
+  appends one JSON line: `{ ts, tool, ok, isError|denied|error, ms, args }`.
+  Arguments are stored sanitized: long strings are cut (2000 chars + marker),
+  arrays are capped at 50 elements, and image-shaped parts are reduced to
+  `{ type, mimeType, bytes }` — base64 payloads never land on disk. Journal write
+  failures log to stderr and never break the call path.
+- **Tool-list TTL.** The proxy caches `GET /tools` at startup and re-fetches it on
+  `tools/list` once it's older than `AHA_TOOLS_TTL` seconds (default 300). A failed
+  refresh keeps the stale list — a transient blip never breaks `tools/list`.
+
+Enforcement lives in the MCP proxy only: `aha-run` talks to the daemon directly and
+deliberately bypasses the policy (it's a human-driven tool, like curl). What this
+does **not** cover yet — no interactive prompting, no DOM-level heuristics, no
+per-site grants keyed on the current tab's origin — is listed in
+[limitations.md](limitations.md#not-yet).

@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- `aha-mcp` trust layer: static policy gating on every `tools/call` before it
+  reaches the daemon (`AHA_POLICY` = `full` (default) | `readonly` fail-safe
+  preset | path to a JSON policy file with per-tool `allow`/`deny` lists,
+  `urlHosts` block/allow with `*.` subdomain wildcards, and `blockedPatterns`
+  regex guards over serialized arguments). Denials return `isError: true` and
+  never touch the browser.
+- `aha-mcp` session journal (`AHA_JOURNAL`): one sanitized JSON line per call
+  (allowed or denied) — long strings truncated, arrays capped, image payloads
+  reduced to `{ type, mimeType, bytes }`; write failures log to stderr and never
+  break the call path.
+- `aha-mcp` tool-list TTL (`AHA_TOOLS_TTL`, seconds, default 300): `tools/list`
+  re-fetches the daemon's tool list once it is stale; failed refreshes keep the
+  cached list.
+- `scripts/mock-daemon.mjs`: the returned server now exposes a `callCount`
+  property (incremented on every `POST /call`) so tests can prove denied calls
+  never reach the daemon.
+- Tests: `test/policy.test.mjs` (unit: policy resolution/validation, call
+  decisions, TTL predicate, argument sanitization) and
+  `test/policy-proxy.test.mjs` (integration: readonly + custom-policy gating,
+  journal contents, invalid-policy startup failure).
+- Docs: trust-layer section in capabilities, "Not yet" gaps in limitations,
+  guardrails/journaling example, README env table + Guardrails section.
 - `aha-mcp`: stdio MCP proxy in front of the daemon — any MCP-capable harness can
   attach. Passes the daemon's tool list through verbatim (no renaming or prefixing)
   and forwards text/image content parts intact; daemon errors surface as

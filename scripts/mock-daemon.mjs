@@ -84,7 +84,7 @@ function dispatch(name, args) {
 }
 
 export function createMockDaemon() {
-  return http.createServer((req, res) => {
+  const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
 
     if (req.method === 'GET' && url.pathname === '/health') {
@@ -107,6 +107,7 @@ export function createMockDaemon() {
     }
 
     if (req.method === 'POST' && url.pathname === '/call') {
+      server.callCount += 1; // every POST /call counts, even malformed ones
       let body = '';
       req.on('data', (c) => (body += c));
       req.on('end', () => {
@@ -127,6 +128,10 @@ export function createMockDaemon() {
     res.writeHead(404, { 'content-type': 'text/plain' });
     res.end('not found');
   });
+  // Count of POST /call requests received (tests use this to prove that
+  // policy-denied calls never reach the daemon).
+  server.callCount = 0;
+  return server;
 }
 
 // Run main only when executed directly (not when imported, e.g. by tests).

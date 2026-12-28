@@ -131,6 +131,29 @@ That's it. Next session, next harness — same tab.
 | `AHA_BROWSER` | `chrome` | Browser name for local mode (passed to `--browser`) | `aha-daemon` |
 | `AHA_HEADLESS` | off | Set to `1` to add `--headless` (local mode only) | `aha-daemon` |
 | `AHA_DAEMON_URL` | `http://127.0.0.1:7788` | Where clients find the daemon | `aha-mcp`, `aha-run` |
+| `AHA_POLICY` | `full` | `full` = allow everything; `readonly` = only the observation tools; any other value = path to a JSON policy file (see Guardrails) | `aha-mcp` |
+| `AHA_JOURNAL` | off | Path for the JSONL session journal — one sanitized line per tool call; off unless set | `aha-mcp` |
+| `AHA_TOOLS_TTL` | `300` | Seconds before `aha-mcp` re-fetches the daemon's tool list | `aha-mcp` |
+
+## Guardrails
+
+`aha-mcp` checks a static policy before any call reaches the daemon — denials
+never touch your browser. `AHA_POLICY=readonly` allows only the observation
+tools (snapshot, screenshot, console, network, page errors); set
+`AHA_JOURNAL=C:/path/to/session.jsonl` for a sanitized per-call log. Custom:
+
+```json
+{
+  "default": "allow",
+  "deny": ["browser_evaluate"],
+  "urlHosts": { "block": ["*.bank.example"] },
+  "blockedPatterns": [{ "pattern": "4111\\d{12}", "reason": "card numbers" }]
+}
+```
+
+Full schema, examples, and honest gaps: [docs/capabilities.md](docs/capabilities.md#trust-layer),
+[docs/examples.md](docs/examples.md#5-guardrails--journaling),
+[docs/limitations.md](docs/limitations.md#not-yet).
 
 ## Capabilities
 

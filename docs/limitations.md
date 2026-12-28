@@ -1,7 +1,7 @@
 # Limitations
 
-Honest list, in two tiers: what's true by design, and what we learned the hard way from
-production use of the extension bridge.
+Honest list, in three tiers: what's true by design, what we learned the hard way from
+production use of the extension bridge, and what the trust layer does not cover yet.
 
 ## By design / generic
 
@@ -71,3 +71,27 @@ Lessons from actually driving a real Chrome through the extension:
    ```js
    () => document.querySelector('form').requestSubmit()
    ```
+
+## Not yet
+
+The trust layer (policy gating + journal in `aha-mcp`) is deliberately simple and
+static. What it does **not** do — and what would have to be built for each:
+
+- **No interactive human-in-the-loop prompting.** Denials are static: a call is
+  allowed or refused by the policy, full stop. An "ask" mode (prompt a human when a
+  call hits a gray zone) would need MCP elicitation or a pending-call queue the
+  harness can answer — that's the next milestone, not a config flag.
+- **No DOM-level heuristics.** Nothing inspects snapshot output for card-number or
+  DOB-shaped fields; guards only see what's *in the tool arguments*. A call that
+  types a number into a field labeled "Card number" passes any argument-based guard
+  unless the literal value matches a `blockedPattern`.
+- **No per-site grants keyed on the current tab's origin.** URL guards only see URLs
+  passed in tool arguments — they can't tell which page the daemon is actually on.
+  Origin-keyed grants ("allow clicks while on `app.example`, deny elsewhere") need a
+  daemon page-state endpoint reporting the active tab's URL.
+- **Policy is enforced by the MCP proxy only.** `aha-run` talks straight to the
+  daemon's HTTP API and bypasses the policy on purpose — it's a human-driven tool,
+  like curl. Anyone who can reach `127.0.0.1:7788` can drive the browser ungated.
+- **The journal stores sanitized arguments verbatim.** Sanitization drops image
+  payloads and trims bulk, but text args land as-is. If your arguments routinely
+  contain secrets, pair the journal with `blockedPatterns` (or keep it off).

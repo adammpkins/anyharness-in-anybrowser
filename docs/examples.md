@@ -1,6 +1,7 @@
 # Examples
 
-Four worked examples: two client configs, one scripted ops flow, one CI setup.
+Five worked examples: two client configs, one scripted ops flow, one CI setup, one
+guardrail/journaling setup.
 
 ## 1. Claude Code
 
@@ -148,3 +149,55 @@ Parallel CI lanes: give each job its own port, and point the runner at it:
 AHA_PORT=7789 AHA_MODE=local AHA_HEADLESS=1 aha-daemon &   # job B
 AHA_DAEMON_URL=http://127.0.0.1:7789 aha-run ci-smoke.json
 ```
+
+## 5. Guardrails & journaling
+
+Scenario: an agent may browse and read anything, but never run raw page JS, never
+touch banking sites (any subdomain), and every call gets logged for later review.
+
+`C:/path/to/policy.json`:
+
+```json
+{
+  "default": "allow",
+  "deny": ["browser_evaluate", "browser_run_code_unsafe"],
+  "urlHosts": { "block": ["*.bank.example", "evil.example"] },
+  "blockedPatterns": [
+    { "pattern": "4111\\d{12}", "reason": "card numbers stay out of the browser" }
+  ]
+}
+```
+
+Environment (PowerShell):
+
+```powershell
+$env:AHA_POLICY = "C:/path/to/policy.json"
+$env:AHA_JOURNAL = "C:/path/to/session.jsonl"
+# $env:AHA_TOOLS_TTL = "300"   # optional — re-fetch /tools after N seconds
+aha-mcp
+```
+
+bash equivalent:
+
+```sh
+export AHA_POLICY="C:/path/to/policy.json"
+export AHA_JOURNAL="C:/path/to/session.jsonl"
+aha-mcp
+```
+
+What you get:
+
+- The ready banner names the mode: `[aha-mcp] ready, proxying 21 tools from
+  http://127.0.0.1:7788 (policy: custom, journal: C:/path/to/session.jsonl)`.
+- A denied call comes back as `isError: true` with text like
+  `aha-mcp policy: browser_navigate denied — url host "sub.bank.example" is blocked
+  by policy`, and the daemon never sees it.
+- The journal grows one JSON line per call (allowed or denied):
+
+  ```json
+  {"ts":"2026-12-28T14:03:11.412Z","tool":"fake_echo_tool","ok":true,"isError":false,"ms":41,"args":{"message":"hi"}}
+  ```
+
+  Image-shaped parts are stored as `{ "type": "image", "mimeType": "image/png",
+  "bytes": 88 }` — never the base64 payload. To start stricter instead of looser,
+  use the built-in preset: `AHA_POLICY=readonly`.
