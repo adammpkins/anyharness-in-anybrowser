@@ -3,9 +3,11 @@
 //
 // Any MCP-capable harness (Claude Code, OpenCode, Cursor, custom agents) can
 // point at this server instead of @playwright/mcp directly. It exposes the
-// SAME tools the daemon advertises (GET /tools) and forwards calls
-// (POST /call), passing text and image content parts through intact, so the
-// daemon's persistent browser tab is shared across every agent session.
+// SAME tools the daemon advertises (GET /tools) — plus one proxy-side tool,
+// aha_list_downloads (the daemon's watched download directory, served by
+// GET /downloads instead of POST /call) — and forwards calls (POST /call),
+// passing text and image content parts through intact, so the daemon's
+// persistent browser tab is shared across every agent session.
 //
 // Trust layer: every tools/call is gated by a static policy (AHA_POLICY)
 // BEFORE it reaches the daemon, and every call is journaled (AHA_JOURNAL)
@@ -31,6 +33,8 @@
 //   GET  /tools       -> bare JSON array of { name, description, inputSchema }
 //   GET  /page-state  -> { ok:true, url, origin, title } | { ok:false, error }
 //                        (404 on a daemon that predates the route: no grant info)
+//   GET  /downloads   -> { ok:true, dir, files[] } | { ok:false, error }
+//                        (503 on a daemon started without AHA_DOWNLOAD_DIR)
 //   POST /call        -> { ok:true, content[], isError } | { ok:false, error }
 //   content[] items: text parts are PLAIN STRINGS; image parts are objects
 //   { type:"image", data:<base64>, mimeType }. This server wraps the plain
@@ -195,9 +199,118 @@ async function tryGrant(policy, tool) {
   return { granted: false, why: `no grant matches origin ${body.origin}` };
 }
 
+// Proxy-side tool: the daemon's watched download directory (opt-in
+// AHA_DOWNLOAD_DIR). Read-only observation — names, sizes and times only,
+// never file contents — so it rides the SAME trust gate as the daemon tools
+// (checkCall + journaling; it's on the readonly allow list) and is served by
+// GET /downloads instead of POST /call.
+const DOWNLOADS_TOOL = {
+  name: 'aha_list_downloads',
+  description:
+    "List files that appeared in the daemon's watched download directory since the daemon started (aha-daemon AHA_DOWNLOAD_DIR). Read-only observation of file names, sizes and times — never reads file contents.",
+  inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+};
+
+// Human-readable relative age: "42 s ago", "1 m ago", "3 h ago", "2 d ago".
+function ago(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return `${s} s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h} h ago`;
+  return `${Math.floor(h / 24)} d ago`;
+}
+
+// Render a GET /downloads body as the tool's text content:
+//   1 new file(s) in <dir> since daemon start:
+//   report.pdf — 12,345 B — 42 s ago (seen 1 m ago)
+// or, with nothing new: "no downloads in <dir> since daemon start".
+// The "(seen …)" part appears only when the daemon provides firstSeenMs.
+function formatDownloads(body) {
+  const now = Date.now();
+  const dir = typeof body.dir === 'string' ? body.dir : '?';
+  const files = Array.isArray(body.files) ? body.files : [];
+  if (files.length === 0) return `no downloads in ${dir} since daemon start`;
+  const lines = files.map((f) => {
+    const name = f && typeof f.name === 'string' ? f.name : '?';
+    const size = f && typeof f.size === 'number' ? f.size.toLocaleString('en-US') : '?';
+    let line = `${name} — ${size} B`;
+    const mtimeMs = f && typeof f.mtime === 'string' ? Date.parse(f.mtime) : NaN;
+    if (Number.isFinite(mtimeMs)) line += ` — ${ago(now - mtimeMs)}`;
+    if (f && typeof f.firstSeenMs === 'number') line += ` (seen ${ago(now - f.firstSeenMs)})`;
+    return line;
+  });
+  return `${files.length} new file${files.length === 1 ? '' : 's'} in ${dir} since daemon start:\n` + lines.join('\n');
+}
+
+// aha_list_downloads call path: same journal shape as a forwarded call
+// (args: {} — the tool takes no arguments); a 503 means the daemon was
+// started without AHA_DOWNLOAD_DIR, which the client can act on directly.
+async function runDownloadsCall(tool, args, approval) {
+  const startedAt = Date.now();
+  let r;
+  try {
+    r = await fetch(`${BASE}/downloads`);
+  } catch (e) {
+    journal.record({
+      ts: new Date().toISOString(),
+      tool,
+      ok: false,
+      error: e.message,
+      ms: Date.now() - startedAt,
+      args: sanitizeArgs(args ?? {}),
+      ...(approval ? { approval } : {}),
+    });
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `aha-mcp: cannot reach aha-daemon at ${BASE} (${e.message}). Start the daemon first (aha-daemon), or set AHA_DAEMON_URL to a running daemon.`,
+        },
+      ],
+      isError: true,
+    };
+  }
+  let body;
+  try {
+    body = await r.json();
+  } catch {
+    body = { ok: false, error: `http ${r.status}: non-JSON response` };
+  }
+  journal.record({
+    ts: new Date().toISOString(),
+    tool,
+    ok: body.ok === true,
+    isError: false,
+    ms: Date.now() - startedAt,
+    args: sanitizeArgs(args ?? {}),
+    ...(approval ? { approval } : {}),
+  });
+  if (body.ok !== true) {
+    if (r.status === 503) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: 'aha-mcp: download watching is not enabled on the daemon (set AHA_DOWNLOAD_DIR and restart it)',
+          },
+        ],
+        isError: true,
+      };
+    }
+    return {
+      content: [{ type: 'text', text: `aha-daemon error: ${body.error ?? JSON.stringify(body)}` }],
+      isError: true,
+    };
+  }
+  return { content: [{ type: 'text', text: formatDownloads(body) }], isError: false };
+}
+
 // Pass the daemon's tools through verbatim (name, description, inputSchema),
 // re-fetching once the cached list is older than AHA_TOOLS_TTL. A failed
 // refresh keeps the stale list — a transient blip must not break tools/list.
+// The proxy's own aha_list_downloads is appended after the daemon's list.
 server.setRequestHandler(ListToolsRequestSchema, async () => {
   if (shouldRefetchTools(toolsFetchedAt, TOOLS_TTL_MS, Date.now())) {
     try {
@@ -217,7 +330,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       console.error(`[aha-mcp] tools refresh failed (${e.message}); keeping the stale list`);
     }
   }
-  return { tools: daemonTools };
+  return { tools: [...daemonTools, DOWNLOADS_TOOL] };
 });
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
@@ -284,6 +397,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       content: [{ type: 'text', text: `aha-mcp policy: ${name} denied — ${verdict.reason}` }],
       isError: true,
     };
+  }
+
+  // aha_list_downloads passed the same trust gate as any other tool (deny /
+  // ask / grants all applied above); serve it from GET /downloads instead of
+  // POST /call — it observes the daemon's disk, not the browser.
+  if (name === 'aha_list_downloads') {
+    return runDownloadsCall(name, args, approval);
   }
 
   const startedAt = Date.now();
@@ -354,5 +474,5 @@ await server.connect(transport);
 // banner describes a final state; on loopback this resolves in milliseconds.
 await approver.httpReady;
 console.error(
-  `[aha-mcp] ready, proxying ${daemonTools.length} tools from ${BASE} (policy: ${policyLabel}, journal: ${journalPath || 'off'}, ask: ${askLabel})`,
+  `[aha-mcp] ready, proxying ${daemonTools.length} daemon tools (+ aha_list_downloads) from ${BASE} (policy: ${policyLabel}, journal: ${journalPath || 'off'}, ask: ${askLabel})`,
 );

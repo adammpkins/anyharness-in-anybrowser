@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Download awareness: `aha-daemon` can watch a directory for finished
+  downloads — `AHA_DOWNLOAD_DIR` (opt-in; off unless set, never created; a
+  missing or invalid path warns and disables the feature). It polls every 2 s,
+  takes a baseline of pre-existing files at startup (never reported), filters
+  partial downloads (`.crdownload`, `.part`, `.tmp`, `.download` suffixes,
+  case-insensitive, plus dotfiles), and reports a file only once it's stable
+  (size unchanged across two consecutive scans, mtime ≥ 1 s old) as
+  `{ name, size, mtime, ageMs, firstSeenMs }` (newest mtime first, capped at
+  50). New endpoint `GET /downloads` (`200 { ok:true, dir, files }`; `503`
+  with a hint when the feature is off). `aha-mcp` adds an argument-less,
+  read-only tool `aha_list_downloads` — on the readonly allow list, same
+  trust-layer gate and journaling as forwarded calls (`args: {}`) — that
+  renders the list as `N new file(s) in <dir> since daemon start:` plus one
+  line per file (`report.pdf — 12,345 B — 42 s ago (seen 1 m ago)`); the ready
+  banner now reads `proxying N daemon tools (+ aha_list_downloads) from …`.
+  `scripts/mock-daemon.mjs` gains `server.downloadsEnabled` /
+  `server.downloads` knobs mirroring the contract.
+- `src/evaluate-result.mjs`: the `/page-state` evaluate-result parser
+  (`extractEvaluateResult` / `parseEvaluateResult`) moved out of `daemon.mjs`
+  into a pure, unit-tested module (behavior identical); the real wire format
+  is pinned as a regression fixture in `test/evaluate-result.test.mjs`.
+- Docs: README (env row, proxy + guardrails notes), capabilities ("Download
+  awareness", readonly preset count), limitations (pinned @playwright/mcp has
+  no native download support; watched dir must match the browser's save
+  location; ~2 s poll window), examples ("Watching downloads").
 - `aha-mcp` per-origin grants: a policy file can carry a top-level `grants`
   array (`[{ "host": "<exact or *.wildcard>", "allow": ["tool", ...] }]`,
   entries validated strictly like the rest of the schema) that auto-approves

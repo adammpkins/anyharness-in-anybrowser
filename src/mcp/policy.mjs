@@ -31,13 +31,16 @@ import path from 'node:path';
 
 // Intentionally conservative: only pure-observation tools are safe by default
 // in readonly mode. Anything not listed here is denied — extend it via a
-// custom policy file if your workflow needs more.
+// custom policy file if your workflow needs more. aha_list_downloads is the
+// proxy's own tool (src/mcp/server.mjs): read-only observation of file names,
+// sizes and times — never file contents — so it belongs on this list too.
 export const READONLY_TOOLS = [
   'browser_snapshot',
   'browser_take_screenshot',
   'browser_console_messages',
   'browser_network_requests',
   'browser_page_errors',
+  'aha_list_downloads',
 ];
 
 const KNOWN_KEYS = new Set(['default', 'allow', 'deny', 'ask', 'urlHosts', 'blockedPatterns', 'grants']);

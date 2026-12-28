@@ -7,6 +7,8 @@
 //   GET  /tools                   -> bare JSON array of MCP tools
 //   GET  /page-state              -> { ok, url, origin, title } | { ok:false, error }
 //                                    (404 when supportsPageState is false)
+//   GET  /downloads               -> { ok:true, dir:'mock', files } | { ok:false, error }
+//                                    (503 when downloadsEnabled is false)
 //   POST /call {"name","arguments"} -> { ok, content[], isError } | { ok:false, error }
 // content[] items: text parts are plain strings; image parts are objects
 // { type:"image", data:<base64>, mimeType }.
@@ -125,6 +127,22 @@ export function createMockDaemon() {
       return;
     }
 
+    if (req.method === 'GET' && url.pathname === '/downloads') {
+      if (!server.downloadsEnabled) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: 'download watching is not enabled (set AHA_DOWNLOAD_DIR on the daemon)',
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, dir: 'mock', files: server.downloads }));
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/call') {
       server.callCount += 1; // every POST /call counts, even malformed ones
       let body = '';
@@ -158,6 +176,14 @@ export function createMockDaemon() {
   //                        route (route answers 404).
   server.pageState = { url: 'https://mock.test/page', title: 'mock page' };
   server.supportsPageState = true;
+  // Test knobs for GET /downloads (set from tests on the returned server):
+  //   downloadsEnabled — set true to enable the route (default false: 503
+  //                      like a daemon started without AHA_DOWNLOAD_DIR).
+  //   downloads        — array of { name, size, mtime } the mock reports as
+  //                      finished downloads (the mock does no real FS
+  //                      watching; extra fields like firstSeenMs pass through).
+  server.downloadsEnabled = false;
+  server.downloads = [];
   return server;
 }
 

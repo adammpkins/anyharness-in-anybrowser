@@ -109,9 +109,15 @@ test('initialize handshake reports the aha-mcp server identity', async () => {
   notify('notifications/initialized');
 });
 
-test('tools/list round-trips the daemon tools verbatim', async () => {
+test('tools/list round-trips the daemon tools verbatim, plus the proxy-side downloads tool', async () => {
   const result = await rpc('tools/list', {});
-  assert.deepEqual(result.tools, TOOLS);
+  // The daemon's tools come first, verbatim; aha-mcp appends exactly one
+  // proxy-side tool after them (aha_list_downloads — see test/downloads-proxy.test.mjs).
+  assert.equal(result.tools.length, TOOLS.length + 1, 'daemon tools + exactly one proxy-side tool');
+  assert.deepEqual(result.tools.slice(0, TOOLS.length), TOOLS);
+  const extra = result.tools[TOOLS.length];
+  assert.equal(extra.name, 'aha_list_downloads');
+  assert.deepEqual(extra.inputSchema, { type: 'object', properties: {}, additionalProperties: false });
   assert.ok(result.tools.some((t) => t.name === 'fake_echo_tool'));
   assert.ok(result.tools.some((t) => t.name === 'fake_image_tool'));
 });
@@ -160,7 +166,7 @@ test('child stdout carries only JSON-RPC frames (ready banner goes to stderr)', 
   for (const line of rawStdoutLines) {
     assert.doesNotThrow(() => JSON.parse(line), `non-JSON line on stdout: ${line.slice(0, 80)}`);
   }
-  assert.match(stderrBuf, /\[aha-mcp\] ready, proxying \d+ tools/);
+  assert.match(stderrBuf, /\[aha-mcp\] ready, proxying \d+ daemon tools \(\+ aha_list_downloads\) from /);
 });
 
 test('unreachable daemon at startup: exit 1, clean stdout, stderr guidance', async () => {

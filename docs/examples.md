@@ -1,7 +1,7 @@
 # Examples
 
-Five worked examples: two client configs, one scripted ops flow, one CI setup, one
-guardrail/journaling setup.
+Six worked examples: two client configs, one scripted ops flow, one CI setup, one
+guardrail/journaling setup, and one download-watching setup.
 
 ## 1. Claude Code
 
@@ -187,8 +187,9 @@ aha-mcp
 
 What you get:
 
-- The ready banner names the mode: `[aha-mcp] ready, proxying 21 tools from
-  http://127.0.0.1:7788 (policy: custom, journal: C:/path/to/session.jsonl, ask: off)`.
+- The ready banner names the mode: `[aha-mcp] ready, proxying 21 daemon tools
+  (+ aha_list_downloads) from http://127.0.0.1:7788 (policy: custom, journal:
+  C:/path/to/session.jsonl, ask: off)`.
 - A denied call comes back as `isError: true` with text like
   `aha-mcp policy: browser_navigate denied — url host "sub.bank.example" is blocked
   by policy`, and the daemon never sees it.
@@ -317,3 +318,50 @@ What you get:
   grant is considered, on a trusted origin or not.
 - The daemon must be recent enough to have `GET /page-state`; an older daemon 404s
   and grants stay silently inactive until it's restarted.
+
+## 6. Watching downloads
+
+Scenario: the agent clicks "export" somewhere and you want to know whether the
+file actually landed — without pointing it at your everyday Downloads folder.
+Give the daemon a dedicated folder to watch.
+
+First, make sure the browser saves downloads there: in extension mode that's
+wherever the owner's Chrome is configured to save them, and a mismatch means
+silence, not an error. Then, in the daemon's terminal:
+
+PowerShell:
+
+```powershell
+$env:AHA_DOWNLOAD_DIR = "C:/path/to/aha-downloads"
+aha-daemon
+```
+
+bash equivalent:
+
+```sh
+export AHA_DOWNLOAD_DIR="C:/path/to/aha-downloads"
+aha-daemon
+```
+
+The restart matters: the watcher starts at daemon boot, and whatever is already
+in the folder becomes the baseline — never reported. Files that appear
+afterwards show up in `aha_list_downloads` once they're finished downloading
+and their size has stopped changing:
+
+```
+1 new file(s) in C:/path/to/aha-downloads since daemon start:
+report.pdf — 12,345 B — 42 s ago (seen 1 m ago)
+```
+
+Notes:
+
+- The daemon polls every ~2 s instead of using `fs.watch` — NTFS rename-on-
+  complete makes watch events flaky for this use case. A download that finishes
+  mid-interval is still caught on the next scan.
+- Partial downloads (`.crdownload` & co.) and dotfiles are filtered out; a file
+  is reported only once its size is unchanged across two consecutive scans and
+  its mtime is a second old.
+- Names, sizes and times only — the daemon never reads file contents.
+- Without `AHA_DOWNLOAD_DIR` the call fails closed with a hint: `aha-mcp:
+  download watching is not enabled on the daemon (set AHA_DOWNLOAD_DIR and
+  restart it)`.

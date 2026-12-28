@@ -64,6 +64,47 @@ text parts as MCP text content and forwards image objects unchanged. (`aha-run`,
 has no vision consumer, renders them as `[image <mimeType> ~<kb>KB]` placeholders
 instead of dumping base64.)
 
+## Download awareness
+
+The pinned `@playwright/mcp` has no download support of any kind, so "did that
+click actually save a file?" is answered the old-fashioned way: by watching a
+directory. It's opt-in — the daemon watches nothing unless you tell it to:
+
+- **Opt-in on the daemon.** Set `AHA_DOWNLOAD_DIR` to the folder the browser
+  saves downloads into, then start the daemon. A missing path or a non-directory
+  logs a warning and leaves the feature off — the daemon never creates the
+  folder. A dedicated folder beats your everyday Downloads folder (see
+  [limitations](limitations.md) for why the two must match).
+- **Baseline rule.** Whatever is already in the directory when the daemon
+  starts forms a baseline and is never reported. Only files that appear *after*
+  startup show up.
+- **Temp files and stability.** Partial downloads (`.crdownload`, `.part`,
+  `.tmp`, `.download` suffixes, case-insensitive, plus dotfiles) are ignored,
+  and a file is reported only once it's stable: size unchanged across two
+  consecutive scans (~2 s apart) and mtime older than ~1 s. Chrome renames
+  `.crdownload` → final name on completion; the stability check waits out that
+  rename instead of reporting half-written files.
+- **Names, sizes and times — never contents.** Each reported file carries
+  `{ name, size, mtime }` plus when the watcher first saw it. Nothing ever
+  reads file bytes.
+- **The endpoint.** `GET /downloads` answers `200 { ok:true, dir, files:[…] }`
+  while enabled (files newest-mtime-first, capped at 50) and
+  `503 { ok:false, error:"download watching is not enabled (set AHA_DOWNLOAD_DIR
+  on the daemon)" }` when the daemon was started without the env var.
+- **The proxy tool.** `aha-mcp` exposes this as `aha_list_downloads` — an
+  argument-less, read-only MCP tool appended after the daemon's own tools. It
+  goes through the same trust layer as everything else (it's on the readonly
+  allow list), journals with `args: {}`, and renders the list as text:
+
+  ```
+  1 new file(s) in C:/path/to/aha-downloads since daemon start:
+  report.pdf — 12,345 B — 42 s ago (seen 1 m ago)
+  ```
+
+  With nothing new: `no downloads in <dir> since daemon start`. Against a
+  daemon without the feature it comes back as an `isError` telling you to set
+  `AHA_DOWNLOAD_DIR` and restart it.
+
 ## Ops-file scripting with retry + result-matching
 
 `aha-run` turns a JSON file into a scripted flow against the daemon. Schema:
@@ -105,11 +146,13 @@ The policy comes from `AHA_POLICY`: `full` (default, allow everything), `readonl
   deny list → `urlHosts.block` → `blockedPatterns` → ask list → allow list →
   default → `urlHosts.allow` restriction. Deny always wins, and hard blocks fire
   before ask, so a human is never prompted about something the policy forbids.
-- **`readonly` fail-safe preset.** `default: "deny"` plus an allow list of the five
+- **`readonly` fail-safe preset.** `default: "deny"` plus an allow list of six
   pure-observation tools: `browser_snapshot`, `browser_take_screenshot`,
-  `browser_console_messages`, `browser_network_requests`, `browser_page_errors`.
-  Deliberately conservative — anything not listed is denied; extend via a custom
-  policy file rather than trusting a longer built-in list.
+  `browser_console_messages`, `browser_network_requests`, `browser_page_errors`,
+  and the proxy-side `aha_list_downloads` (names/sizes/times only — see
+  [Download awareness](#download-awareness)). Deliberately conservative —
+  anything not listed is denied; extend via a custom policy file rather than
+  trusting a longer built-in list.
 - **URL host guards.** `urlHosts.block` / `urlHosts.allow` apply to every URL found
   anywhere in the tool arguments (a recursive walk of all string values). Entries
   match a host exactly, or — with a `*.` prefix — the base host **and** any

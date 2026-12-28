@@ -29,6 +29,18 @@ production use of the extension bridge, and what the trust layer does not cover 
   the harness spawns it. If you restart the daemon with a different tool set (different
   `@playwright/mcp` version or capability flags), the stale list sticks around until
   the harness respawns `aha-mcp`.
+- **No native download support in the pinned `@playwright/mcp@0.0.83`.** The installed
+  dist has zero download handling — no events, no tools, no flag — which is why
+  download awareness works by watching a directory instead of hooking the browser.
+  Upstream is adding download handling in later releases; revisit when the pin is
+  upgraded.
+- **The watched download dir must match where the browser actually saves.** In
+  extension mode that's wherever the owner's Chrome is configured to save downloads
+  (typically the Downloads folder). Point `AHA_DOWNLOAD_DIR` at the wrong place and
+  you get silence, not an error.
+- **Download watching is a ~2 s poll, not an event feed.** A download that finishes
+  inside one scan interval is still caught (the stability check just waits for the
+  next scan), but a file renamed or deleted within the window may slip past it.
 
 ## Field notes (production use of the extension bridge)
 

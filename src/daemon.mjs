@@ -23,12 +23,16 @@
 //                PLAYWRIGHT_MCP_EXTENSION_TOKEN (never read from anywhere else)
 //   AHA_BROWSER — browser name for local mode (default chrome)
 //   AHA_HEADLESS — "1" adds --headless (local mode only)
+//   AHA_DOWNLOAD_DIR — optional directory to watch for finished downloads
+//                (off unless set; see GET /downloads below)
 //
 // API (http://<AHA_HOST>:<AHA_PORT>):
 //   GET  /health                  -> { ok, pid }
 //   GET  /stderr?tail=4000        -> recent mcp server stderr
 //   GET  /tools                   -> MCP tools/list result
 //   GET  /page-state              -> { ok, url, origin, title } | { ok:false, error }
+//   GET  /downloads               -> { ok, dir, files[] } | { ok:false, error }
+//                                    (503 when AHA_DOWNLOAD_DIR is unset)
 //   POST /call {"name","arguments"} -> { ok, content[], isError } | { ok:false, error }
 //
 // content[] items: text parts are plain strings; image parts are passed
@@ -38,7 +42,11 @@
 // Tool calls are serialized (one at a time) because they share one page.
 
 import { spawn } from 'node:child_process';
+import { readdirSync, statSync } from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
+import { parseEvaluateResult } from './evaluate-result.mjs';
+import { createScanState, scanDownloads } from './downloads.mjs';
 
 const HOST = process.env.AHA_HOST || '127.0.0.1';
 const PORT = Number(process.env.AHA_PORT || 7788);
@@ -149,62 +157,66 @@ function enqueue(work) {
   return run;
 }
 
-// --- /page-state parsing ------------------------------------------------------
-// playwright-mcp wraps browser_evaluate output in display sections (a
-// convention, not a stable contract): the value sits under "### Result",
-// followed by "### Ran Playwright code". Take the lines between them; when
-// the marker is absent, fall back to the first balanced top-level {...}.
-function extractEvaluateResult(text) {
-  if (typeof text !== 'string') return null;
-  const lines = text.split('\n');
-  const start = lines.findIndex((l) => l.trim() === '### Result');
-  if (start !== -1) {
-    let end = lines.length;
-    for (let i = start + 1; i < lines.length; i++) {
-      if (lines[i].startsWith('### ')) {
-        end = i;
-        break;
-      }
-    }
-    const section = lines.slice(start + 1, end).join('\n').trim();
-    if (section !== '') return section;
-  }
-  const open = text.indexOf('{');
-  if (open === -1) return null;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = open; i < text.length; i++) {
-    const ch = text[i];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === '\\') escaped = true;
-      else if (ch === '"') inString = false;
-      continue;
-    }
-    if (ch === '"') inString = true;
-    else if (ch === '{') depth += 1;
-    else if (ch === '}') {
-      depth -= 1;
-      if (depth === 0) return text.slice(open, i + 1);
-    }
-  }
-  return null;
-}
+// --- optional download-dir watcher (AHA_DOWNLOAD_DIR) -------------------------
+// Off unless AHA_DOWNLOAD_DIR is set. Interval polling (~2 s), NOT fs.watch:
+// NTFS/explorer rename-on-complete makes watch events flaky for this use case,
+// and polling one directory is trivially cheap. The scan rules (temp names,
+// baseline, stability) live in the pure src/downloads.mjs module; this block
+// only does the readdir+stat and serves the latest result from /downloads.
+let downloadsDir = null;
+let downloadsFiles = [];
+let downloadsTimer = null;
+let downloadsScanBroken = false; // log the first scan failure once, then stay quiet
 
-/** Parse an evaluate result into { url, title }; null when unusable. */
-function parseEvaluateResult(text) {
-  const candidate = extractEvaluateResult(text);
-  if (candidate === null) return null;
-  let obj;
+const downloadDirRaw = process.env.AHA_DOWNLOAD_DIR ?? '';
+if (downloadDirRaw !== '') {
+  let dirOk = false;
   try {
-    obj = JSON.parse(candidate);
+    dirOk = statSync(downloadDirRaw).isDirectory();
   } catch {
-    return null;
+    dirOk = false;
   }
-  if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) return null;
-  if (typeof obj.url !== 'string') return null;
-  return { url: obj.url, title: typeof obj.title === 'string' ? obj.title : null };
+  if (!dirOk) {
+    // Missing or not a directory: warn and stay disabled. Do NOT create it,
+    // do NOT crash — the rest of the daemon is unaffected.
+    console.error(
+      `[daemon] AHA_DOWNLOAD_DIR ${JSON.stringify(downloadDirRaw)} does not exist or is not a directory; download watching disabled (it is not created)`,
+    );
+  } else {
+    downloadsDir = downloadDirRaw;
+    // Baseline: whatever is already here when watching starts is never
+    // reported ("since daemon start").
+    let baselineNames = [];
+    try {
+      baselineNames = readdirSync(downloadsDir);
+    } catch {
+      // Unreadable right now; the first scan will retry and the baseline
+      // simply starts empty.
+    }
+    const scanState = createScanState(baselineNames);
+    downloadsTimer = setInterval(() => {
+      try {
+        const entries = [];
+        for (const d of readdirSync(downloadsDir, { withFileTypes: true })) {
+          if (!d.isFile()) continue; // directories are filtered before scanning
+          try {
+            const st = statSync(path.join(downloadsDir, d.name));
+            entries.push({ name: d.name, size: st.size, mtimeMs: st.mtimeMs });
+          } catch {
+            // Vanished between readdir and stat; skip it this scan.
+          }
+        }
+        downloadsFiles = scanDownloads(entries, scanState, Date.now()).files;
+      } catch (e) {
+        if (!downloadsScanBroken) {
+          downloadsScanBroken = true;
+          console.error(`[daemon] downloads scan failed (${e.message}); keeping the last good list`);
+        }
+      }
+    }, 2000);
+    downloadsTimer.unref(); // must not keep the process alive
+    console.log(`[daemon] watching for downloads in ${downloadsDir}`);
+  }
 }
 
 const server = http.createServer((req, res) => {
@@ -290,6 +302,22 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (req.method === 'GET' && url.pathname === '/downloads') {
+    if (downloadsDir === null) {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: 'download watching is not enabled (set AHA_DOWNLOAD_DIR on the daemon)',
+        }),
+      );
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, dir: downloadsDir, files: downloadsFiles }));
+    return;
+  }
+
   if (req.method === 'POST' && url.pathname === '/call') {
     let body = '';
     req.on('data', (c) => (body += c));
@@ -331,6 +359,7 @@ server.listen(PORT, HOST, () => {
 
 function shutdown(sig) {
   console.error(`[daemon] ${sig} received, stopping`);
+  if (downloadsTimer) clearInterval(downloadsTimer);
   try { child.kill(); } catch { /* already gone */ }
   process.exit(0);
 }
