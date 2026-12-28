@@ -9,15 +9,20 @@
 //
 // Trust layer: every tools/call is gated by a static policy (AHA_POLICY)
 // BEFORE it reaches the daemon, and every call is journaled (AHA_JOURNAL)
-// with sanitized arguments. See src/mcp/policy.mjs and src/mcp/journal.mjs.
+// with sanitized arguments. Calls that hit an "ask" verdict are held for a
+// human decision (MCP elicitation, else a local HTTP approval endpoint, else
+// denied — fail closed). See src/mcp/policy.mjs, src/mcp/approval.mjs and
+// src/mcp/journal.mjs.
 //
 // Usage: aha-mcp             # or: node src/mcp/server.mjs
 //
 // Environment:
-//   AHA_DAEMON_URL — daemon base URL (default http://127.0.0.1:7788)
-//   AHA_POLICY     — "full" (default) | "readonly" | path to a JSON policy file
-//   AHA_JOURNAL    — path for the JSONL session journal (off unless set)
-//   AHA_TOOLS_TTL  — seconds before the daemon tool list is re-fetched (default 300)
+//   AHA_DAEMON_URL  — daemon base URL (default http://127.0.0.1:7788)
+//   AHA_POLICY      — "full" (default) | "readonly" | "interactive" | path to a JSON policy file
+//   AHA_JOURNAL     — path for the JSONL session journal (off unless set)
+//   AHA_TOOLS_TTL   — seconds before the daemon tool list is re-fetched (default 300)
+//   AHA_ASK_PORT    — port for the local approval endpoint (off unless set; loopback only)
+//   AHA_ASK_TIMEOUT — seconds a held "ask" call waits for a human (default 300)
 //
 // Wire format (must match src/daemon.mjs exactly):
 //   GET  /tools -> bare JSON array of { name, description, inputSchema }
@@ -35,6 +40,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { resolvePolicy, checkCall, shouldRefetchTools } from './policy.mjs';
 import { createJournal, sanitizeArgs } from './journal.mjs';
+import { createApprover } from './approval.mjs';
 
 const BASE = process.env.AHA_DAEMON_URL || 'http://127.0.0.1:7788';
 
@@ -53,6 +59,36 @@ const policyLabel =
 const journalPath = process.env.AHA_JOURNAL || null; // empty string means off
 const journal = createJournal(journalPath);
 const TOOLS_TTL_MS = Number(process.env.AHA_TOOLS_TTL || 300) * 1000;
+
+// --- startup: ask mode (human-in-the-loop approvals) -------------------------
+// Config errors exit here, BEFORE anything talks to the daemon — same rule as
+// an invalid policy file.
+
+const askPortRaw = process.env.AHA_ASK_PORT ?? '';
+let askPort = null;
+if (askPortRaw !== '') {
+  const n = Number(askPortRaw);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    console.error(
+      `aha-mcp: invalid AHA_ASK_PORT: ${JSON.stringify(askPortRaw)} (want an integer port 1..65535, or leave unset to disable the approval endpoint)`,
+    );
+    process.exit(1);
+  }
+  askPort = n;
+}
+const askTimeoutRaw = process.env.AHA_ASK_TIMEOUT ?? '';
+let askTimeoutSec;
+if (askTimeoutRaw !== '') {
+  const t = Number(askTimeoutRaw);
+  if (!Number.isFinite(t) || t <= 0) {
+    console.error(`aha-mcp: invalid AHA_ASK_TIMEOUT: ${JSON.stringify(askTimeoutRaw)} (want seconds > 0, e.g. 300)`);
+    process.exit(1);
+  }
+  askTimeoutSec = t;
+} else {
+  askTimeoutSec = 300;
+}
+const askLabel = askPort === null ? 'off' : `port ${askPort}, timeout ${askTimeoutSec}s`;
 
 // --- startup: learn the daemon's tool list ----------------------------------
 
@@ -79,6 +115,41 @@ const server = new Server(
   { name: 'aha-mcp', version: '0.1.0' },
   { capabilities: { tools: {} } },
 );
+
+// Ask mode: the elicitor wraps elicitInput with a fixed two-field schema. The
+// SDK enforces the timeout itself (RequestOptions.timeout) and rejects with an
+// McpError of code -32001 when it fires; approval.mjs maps that to "expired".
+const APPROVAL_SCHEMA = {
+  type: 'object',
+  properties: {
+    decision: {
+      type: 'string',
+      enum: ['approve', 'deny'],
+      title: 'Decision',
+      description: 'Approve or deny this tool call.',
+    },
+    note: { type: 'string', title: 'Note', description: 'Optional note (recorded in the journal).' },
+  },
+  required: ['decision'],
+};
+const approver = createApprover({
+  elicitor: async (req) =>
+    server.elicitInput(
+      { mode: 'form', message: `Approve ${req.tool}?\n${req.preview}`, requestedSchema: APPROVAL_SCHEMA },
+      { timeout: askTimeoutSec * 1000 },
+    ),
+  httpPort: askPort,
+  timeoutMs: askTimeoutSec * 1000,
+  log: (line) => console.error(line),
+});
+
+// Short, sanitized, human-readable rendering of the call arguments for the
+// approval prompt. sanitizeArgs drops image payloads; the hard cap keeps the
+// prompt small no matter what the agent sends.
+function approvalPreview(args) {
+  const text = JSON.stringify(sanitizeArgs(args ?? {}));
+  return text.length > 800 ? text.slice(0, 800) + '…' : text;
+}
 
 // Pass the daemon's tools through verbatim (name, description, inputSchema),
 // re-fetching once the cached list is older than AHA_TOOLS_TTL. A failed
@@ -110,7 +181,38 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   // Trust layer: decide BEFORE touching the daemon. Denials never reach it.
   const verdict = checkCall(policy, name, args ?? {});
-  if (!verdict.allowed) {
+
+  // Ask mode: hold the call for a human decision before anything else. An
+  // unapproved call is journaled and returned as an error WITHOUT touching
+  // the daemon; an approved one skips the allow/deny gate below (an ask
+  // verdict carries no `allowed` flag — its outcome IS the decision) and
+  // falls through to the normal forward path.
+  let approval = null; // { channel, outcome, waitedMs, note? } — journal field
+  if (verdict.ask) {
+    const decision = await approver.requestApproval({ tool: name, preview: approvalPreview(args) });
+    approval = { channel: decision.channel, outcome: decision.outcome, waitedMs: decision.waitedMs };
+    if (decision.note) approval.note = decision.note;
+    if (decision.outcome !== 'approved') {
+      journal.record({
+        ts: new Date().toISOString(),
+        tool: name,
+        ok: false,
+        denied: `approval ${decision.outcome}`,
+        approval,
+        ms: 0,
+        args: sanitizeArgs(args ?? {}),
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `aha-mcp approval: ${name} not approved (${decision.outcome}${decision.note ? ': ' + decision.note : ''})`,
+          },
+        ],
+        isError: true,
+      };
+    }
+  } else if (!verdict.allowed) {
     journal.record({
       ts: new Date().toISOString(),
       tool: name,
@@ -141,6 +243,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       error: e.message,
       ms: Date.now() - startedAt,
       args: sanitizeArgs(args ?? {}),
+      ...(approval ? { approval } : {}),
     });
     return {
       content: [
@@ -165,6 +268,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     isError: !!body.isError,
     ms: Date.now() - startedAt,
     args: sanitizeArgs(args ?? {}),
+    ...(approval ? { approval } : {}),
   });
   if (body.ok !== true) {
     return {
@@ -187,6 +291,9 @@ transport.onclose = () => {
   process.exit(0);
 };
 await server.connect(transport);
+// Settle the approval endpoint's bind (success or EADDRINUSE degrade) so the
+// banner describes a final state; on loopback this resolves in milliseconds.
+await approver.httpReady;
 console.error(
-  `[aha-mcp] ready, proxying ${daemonTools.length} tools from ${BASE} (policy: ${policyLabel}, journal: ${journalPath || 'off'})`,
+  `[aha-mcp] ready, proxying ${daemonTools.length} tools from ${BASE} (policy: ${policyLabel}, journal: ${journalPath || 'off'}, ask: ${askLabel})`,
 );

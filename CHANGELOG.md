@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- `aha-mcp` ask mode (human-in-the-loop approvals): a policy verdict can now
+  hold a call for a human decision before anything reaches the daemon.
+  `AHA_POLICY=interactive` (or `"default": "ask"` / an `"ask"` list in a file
+  policy) marks tools that require approval; hard blocks (deny list,
+  `urlHosts.block`, `blockedPatterns`) still fire before ask, so a human is
+  never prompted about something the policy forbids. Channels are tried in
+  order: MCP form elicitation (when the client advertises support), then the
+  local approval endpoint (`AHA_ASK_PORT`: `GET /pending`,
+  `POST /decide {"id":n,"decision":"approve"|"deny"}`, loopback-only, bind
+  failure degrades without crashing), then fail closed. `AHA_ASK_TIMEOUT`
+  (seconds, default 300) bounds the wait; expiry and missing channels deny.
+  Ask-path calls — approved or not — record
+  `approval: { channel, outcome, waitedMs, note? }` in the journal.
+- Tests: `test/ask-proxy.test.mjs` (integration: elicitation accept/decline,
+  HTTP pending/approve/deny, timeout expiry, fail-closed no-channel, journal
+  approval field, invalid `AHA_ASK_*` startup failures) plus ask-mode unit
+  cases in `test/policy.test.mjs`.
+- Docs: "Human-in-the-loop approvals" in capabilities, "Approving calls"
+  example, remaining HITL gaps in limitations, README env table + trimmed
+  Guardrails section.
+- Repo: `.gitattributes` (LF line endings, text auto-detection).
 - `aha-mcp` trust layer: static policy gating on every `tools/call` before it
   reaches the daemon (`AHA_POLICY` = `full` (default) | `readonly` fail-safe
   preset | path to a JSON policy file with per-tool `allow`/`deny` lists,

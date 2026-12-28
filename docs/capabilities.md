@@ -98,11 +98,13 @@ lives in [examples.md](examples.md#3-ops-file-scripted-flow-with-retry).
 forwarded to the daemon — a denied call never touches the browser, and the denial
 comes back as an `isError` result (`aha-mcp policy: <tool> denied — <reason>`).
 The policy comes from `AHA_POLICY`: `full` (default, allow everything), `readonly`,
-or a path to a JSON policy file.
+`interactive` (hold every call for a human approval), or a path to a JSON policy file.
 
-- **Per-tool allow/deny.** `default: "allow" | "deny"` sets the baseline; explicit
-  `allow` and `deny` lists override it per tool (an explicit deny always wins).
-  In `default: "deny"` mode, anything not on the allow list is refused.
+- **Per-tool allow/deny/ask.** `default: "allow" | "deny" | "ask"` sets the baseline;
+  explicit `allow`, `deny` and `ask` lists override it per tool. Decision order:
+  deny list → `urlHosts.block` → `blockedPatterns` → ask list → allow list →
+  default → `urlHosts.allow` restriction. Deny always wins, and hard blocks fire
+  before ask, so a human is never prompted about something the policy forbids.
 - **`readonly` fail-safe preset.** `default: "deny"` plus an allow list of the five
   pure-observation tools: `browser_snapshot`, `browser_take_screenshot`,
   `browser_console_messages`, `browser_network_requests`, `browser_page_errors`.
@@ -112,7 +114,9 @@ or a path to a JSON policy file.
   anywhere in the tool arguments (a recursive walk of all string values). Entries
   match a host exactly, or — with a `*.` prefix — the base host **and** any
   subdomain (`*.bank.example` blocks `bank.example` and `sub.bank.example`).
-  Block is checked first; when an allow list is present, hosts not on it are denied.
+  Block is checked early — before ask, so a blocked host is denied without
+  prompting; when an allow list is present, hosts not on it are denied for calls
+  the allow list or default already permitted.
 - **Argument pattern guards.** `blockedPatterns` is a list of `{ pattern, reason? }`
   where `pattern` is a JS regex source tested against the JSON-serialized arguments;
   a match denies the call with `reason` (or a generic message). Handy for keeping
@@ -127,8 +131,32 @@ or a path to a JSON policy file.
   `tools/list` once it's older than `AHA_TOOLS_TTL` seconds (default 300). A failed
   refresh keeps the stale list — a transient blip never breaks `tools/list`.
 
+### Human-in-the-loop approvals (`ask`)
+
+A call that lands on an *ask* verdict is held — nothing reaches the daemon until a
+human decides. Channels are tried in order:
+
+1. **MCP elicitation** — if the client advertises form-elicitation support, the proxy
+   sends an `elicitation/create` request with a two-field form: `decision`
+   (`approve` | `deny`, required) plus an optional `note`. Accept + approve forwards
+   the call; decline, cancel, or any other answer denies it. The wait is bounded by
+   `AHA_ASK_TIMEOUT` (default 300 s); expiry denies.
+2. **Local HTTP endpoint** — when `AHA_ASK_PORT` is set, the proxy binds
+   `127.0.0.1:<port>` (loopback only): `GET /pending` lists held calls
+   (`{id, tool, preview, ts}`) and `POST /decide` takes
+   `{"id":n,"decision":"approve"|"deny"}`. A bind failure degrades this channel
+   without crashing the proxy.
+3. **Fail closed** — with neither channel available, the call is denied immediately
+   (`no approval channel`) rather than forwarded.
+
+Every ask-path call — approved or not — records `approval: { channel, outcome,
+waitedMs, note? }` in the journal, and a non-approved call comes back as
+`aha-mcp approval: <tool> not approved (<outcome>)`. Unapproved calls never reach
+the daemon. See [examples.md](examples.md#approving-calls) for the workflow.
+
 Enforcement lives in the MCP proxy only: `aha-run` talks to the daemon directly and
 deliberately bypasses the policy (it's a human-driven tool, like curl). What this
-does **not** cover yet — no interactive prompting, no DOM-level heuristics, no
+does **not** cover yet — whole-call approvals only, elicitation-capable clients for
+the native channel, loopback-only approval transport, no DOM-level heuristics, no
 per-site grants keyed on the current tab's origin — is listed in
 [limitations.md](limitations.md#not-yet).

@@ -131,29 +131,25 @@ That's it. Next session, next harness — same tab.
 | `AHA_BROWSER` | `chrome` | Browser name for local mode (passed to `--browser`) | `aha-daemon` |
 | `AHA_HEADLESS` | off | Set to `1` to add `--headless` (local mode only) | `aha-daemon` |
 | `AHA_DAEMON_URL` | `http://127.0.0.1:7788` | Where clients find the daemon | `aha-mcp`, `aha-run` |
-| `AHA_POLICY` | `full` | `full` = allow everything; `readonly` = only the observation tools; any other value = path to a JSON policy file (see Guardrails) | `aha-mcp` |
+| `AHA_POLICY` | `full` | `full` = allow everything; `readonly` = only the observation tools; `interactive` = hold every call for a human approval; any other value = path to a JSON policy file (see Guardrails) | `aha-mcp` |
 | `AHA_JOURNAL` | off | Path for the JSONL session journal — one sanitized line per tool call; off unless set | `aha-mcp` |
 | `AHA_TOOLS_TTL` | `300` | Seconds before `aha-mcp` re-fetches the daemon's tool list | `aha-mcp` |
+| `AHA_ASK_PORT` | off | Port for the local approval endpoint (`GET /pending`, `POST /decide`), bound to loopback only; unset = off | `aha-mcp` |
+| `AHA_ASK_TIMEOUT` | `300` | Seconds a held "ask" call waits for a human decision before failing closed | `aha-mcp` |
 
 ## Guardrails
 
 `aha-mcp` checks a static policy before any call reaches the daemon — denials
 never touch your browser. `AHA_POLICY=readonly` allows only the observation
-tools (snapshot, screenshot, console, network, page errors); set
-`AHA_JOURNAL=C:/path/to/session.jsonl` for a sanitized per-call log. Custom:
+tools; `interactive` holds every call for a human approval (MCP elicitation,
+or the local endpoint when `AHA_ASK_PORT` is set); `AHA_JOURNAL=path` logs each
+call sanitized. Custom policies are JSON files:
 
 ```json
-{
-  "default": "allow",
-  "deny": ["browser_evaluate"],
-  "urlHosts": { "block": ["*.bank.example"] },
-  "blockedPatterns": [{ "pattern": "4111\\d{12}", "reason": "card numbers" }]
-}
+{ "default": "ask", "allow": ["browser_snapshot"], "deny": ["browser_evaluate"] }
 ```
 
-Full schema, examples, and honest gaps: [docs/capabilities.md](docs/capabilities.md#trust-layer),
-[docs/examples.md](docs/examples.md#5-guardrails--journaling),
-[docs/limitations.md](docs/limitations.md#not-yet).
+Full schema, examples, and honest gaps: [capabilities](docs/capabilities.md#trust-layer), [examples](docs/examples.md#5-guardrails--journaling), [gaps](docs/limitations.md#not-yet).
 
 ## Capabilities
 

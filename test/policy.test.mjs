@@ -185,3 +185,97 @@ test('resolvePolicy: bad "default" value and invalid regex both throw descriptiv
   fs.unlinkSync(missing);
   assert.throws(() => resolvePolicy({ AHA_POLICY: missing }), /cannot read policy file/);
 });
+
+// --- ask mode ----------------------------------------------------------------
+
+test('resolvePolicy: "interactive" gives the ask-everything shape', () => {
+  assert.deepEqual(resolvePolicy({ AHA_POLICY: 'interactive' }), { default: 'ask' });
+});
+
+test('resolvePolicy: file policies accept an "ask" list and default:"ask"', () => {
+  const file = tmpFile('ask-policy.json', JSON.stringify({
+    default: 'ask',
+    allow: ['browser_snapshot'],
+    ask: ['browser_click'],
+  }));
+  const policy = resolvePolicy({ AHA_POLICY: file });
+  assert.equal(policy.default, 'ask');
+  assert.deepEqual(policy.allow, ['browser_snapshot']);
+  assert.deepEqual(policy.ask, ['browser_click']);
+  // "ask" is validated like the other lists.
+  const badAsk = tmpFile('bad-ask.json', JSON.stringify({ ask: ['ok', 42] }));
+  assert.throws(() => resolvePolicy({ AHA_POLICY: badAsk }), /policy "ask" must be an array of strings/);
+});
+
+test('checkCall: ask list beats the allow list and default-allow', () => {
+  const bothLists = checkCall(
+    { default: 'allow', allow: ['browser_click'], ask: ['browser_click'] },
+    'browser_click',
+    {},
+  );
+  assert.deepEqual(bothLists, { ask: true, reason: 'tool requires approval' });
+  const defaultAllow = checkCall({ default: 'allow', ask: ['browser_click'] }, 'browser_click', {});
+  assert.deepEqual(defaultAllow, { ask: true, reason: 'tool requires approval' });
+  // A tool on neither list follows the default.
+  assert.deepEqual(checkCall({ default: 'allow', ask: ['browser_click'] }, 'browser_type', {}), { allowed: true });
+});
+
+test('checkCall: default-ask catches unlisted tools; explicit allow still passes', () => {
+  const interactive = resolvePolicy({ AHA_POLICY: 'interactive' });
+  assert.deepEqual(checkCall(interactive, 'browser_click', {}), {
+    ask: true,
+    reason: 'default policy requires approval',
+  });
+  // An explicit allow list carves exceptions out of ask-everything.
+  const withAllow = checkCall({ default: 'ask', allow: ['browser_snapshot'] }, 'browser_snapshot', {});
+  assert.deepEqual(withAllow, { allowed: true });
+});
+
+test('checkCall: deny still beats ask', () => {
+  const verdict = checkCall(
+    { default: 'allow', deny: ['browser_evaluate'], ask: ['browser_evaluate'] },
+    'browser_evaluate',
+    {},
+  );
+  assert.equal(verdict.allowed, false);
+  assert.equal(verdict.reason, 'tool is on the deny list');
+});
+
+test('checkCall: hard blocks fire BEFORE ask (never prompt about what policy forbids)', () => {
+  const askTool = { default: 'allow', ask: ['browser_navigate'] };
+  // Blocked URL host wins over the ask list.
+  const blockedUrl = checkCall(
+    { ...askTool, urlHosts: { block: ['evil.example'] } },
+    'browser_navigate',
+    { url: 'https://evil.example/x' },
+  );
+  assert.equal(blockedUrl.allowed, false);
+  assert.match(blockedUrl.reason, /url host "evil\.example" is blocked by policy/);
+  assert.equal(blockedUrl.ask, undefined);
+  // A blocked argument pattern wins over the ask list too.
+  const blockedPattern = checkCall(
+    { ...askTool, blockedPatterns: [{ pattern: 'secret', reason: 'no secrets' }] },
+    'browser_navigate',
+    { url: 'https://ok.example/?key=secret' },
+  );
+  assert.equal(blockedPattern.allowed, false);
+  assert.equal(blockedPattern.reason, 'no secrets');
+  assert.equal(blockedPattern.ask, undefined);
+  // And a clean call from the same policy still asks.
+  assert.deepEqual(checkCall(askTool, 'browser_navigate', { url: 'https://ok.example/' }), {
+    ask: true,
+    reason: 'tool requires approval',
+  });
+});
+
+test('checkCall: urlHosts.allow restriction applies after allow/default, not to ask-list tools', () => {
+  const policy = { default: 'allow', ask: ['browser_click'], urlHosts: { allow: ['good.example'] } };
+  // default-allowed tool with an off-list URL host: denied as before.
+  const denied = checkCall(policy, 'browser_navigate', { url: 'https://other.example/' });
+  assert.equal(denied.allowed, false);
+  assert.match(denied.reason, /url host "other\.example" is not on the allow list/);
+  // ask-list tool with the same URL: held for a human instead (they can see
+  // the URL in the preview) — the allow-list restriction does not pre-empt ask.
+  const asked = checkCall(policy, 'browser_click', { url: 'https://other.example/' });
+  assert.deepEqual(asked, { ask: true, reason: 'tool requires approval' });
+});

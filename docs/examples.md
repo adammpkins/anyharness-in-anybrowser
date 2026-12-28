@@ -188,7 +188,7 @@ aha-mcp
 What you get:
 
 - The ready banner names the mode: `[aha-mcp] ready, proxying 21 tools from
-  http://127.0.0.1:7788 (policy: custom, journal: C:/path/to/session.jsonl)`.
+  http://127.0.0.1:7788 (policy: custom, journal: C:/path/to/session.jsonl, ask: off)`.
 - A denied call comes back as `isError: true` with text like
   `aha-mcp policy: browser_navigate denied — url host "sub.bank.example" is blocked
   by policy`, and the daemon never sees it.
@@ -201,3 +201,65 @@ What you get:
   Image-shaped parts are stored as `{ "type": "image", "mimeType": "image/png",
   "bytes": 88 }` — never the base64 payload. To start stricter instead of looser,
   use the built-in preset: `AHA_POLICY=readonly`.
+
+### Approving calls
+
+Scenario: the agent may do anything, but every call needs a human's yes first — e.g.
+a new machine where you want to watch what an agent does before trusting it. Use
+the preset (`AHA_POLICY=interactive`) or a file policy like:
+
+```json
+{ "default": "ask", "allow": ["browser_snapshot"] }
+```
+
+Environment (PowerShell) — with the local approval endpoint on port 7798:
+
+```powershell
+$env:AHA_POLICY = "C:/path/to/policy.json"
+$env:AHA_ASK_PORT = "7798"
+$env:AHA_ASK_TIMEOUT = "300"   # optional — seconds a held call waits for a human
+aha-mcp
+```
+
+bash equivalent:
+
+```sh
+export AHA_POLICY="C:/path/to/policy.json"
+export AHA_ASK_PORT="7798"
+export AHA_ASK_TIMEOUT="300"
+aha-mcp
+```
+
+When the agent hits an ask-listed tool, the call is held and the proxy prints a
+line like this on stderr:
+
+```
+[aha-mcp] approval pending #1: browser_click — POST http://127.0.0.1:7798/decide {"id":1,"decision":"approve"} (or "deny"); list with GET http://127.0.0.1:7798/pending
+```
+
+List what's waiting, then decide (PowerShell):
+
+```powershell
+Invoke-RestMethod -Method Get http://127.0.0.1:7798/pending
+Invoke-RestMethod -Method Post http://127.0.0.1:7798/decide `
+  -ContentType "application/json" -Body '{"id":1,"decision":"approve"}'
+```
+
+curl equivalent:
+
+```sh
+curl -s http://127.0.0.1:7798/pending
+curl -s -X POST http://127.0.0.1:7798/decide \
+  -H 'content-type: application/json' -d '{"id":1,"decision":"approve"}'
+```
+
+Notes:
+
+- If the harness supports MCP form elicitation (and advertises it), the prompt goes
+  through the client UI instead — no port needed; `AHA_ASK_PORT` is the channel
+  for clients that don't.
+- An undecided call expires after `AHA_ASK_TIMEOUT` seconds and is denied. With
+  neither channel available, the call is denied immediately — ask mode fails
+  closed, never open.
+- Approved *and* denied ask-path calls both land in the journal with an
+  `approval: { channel, outcome, waitedMs, note? }` field.

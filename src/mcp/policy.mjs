@@ -7,14 +7,16 @@
 // Policy sources (env.AHA_POLICY):
 //   unset / "" / "full"  -> { default: "allow" }
 //   "readonly"           -> { default: "deny", allow: READONLY_TOOLS }
+//   "interactive"        -> { default: "ask" }
 //   anything else        -> a JSON file path (relative paths resolve against
 //                           process.cwd()) with the shape documented below.
 //
 // File shape (all keys optional; defaults shown):
 //   {
-//     "default": "allow",                      // "allow" | "deny"
+//     "default": "allow",                      // "allow" | "deny" | "ask"
 //     "allow": ["tool_name"],                  // explicit allow list
 //     "deny": ["tool_name"],                   // explicit deny list (wins over default)
+//     "ask": ["tool_name"],                    // explicit ask list (human approves)
 //     "urlHosts": { "block": ["*.x"], "allow": ["y"] },
 //     "blockedPatterns": [{ "pattern": "<JS regex source>", "reason": "why" }]
 //   }
@@ -33,12 +35,13 @@ export const READONLY_TOOLS = [
   'browser_page_errors',
 ];
 
-const KNOWN_KEYS = new Set(['default', 'allow', 'deny', 'urlHosts', 'blockedPatterns']);
+const KNOWN_KEYS = new Set(['default', 'allow', 'deny', 'ask', 'urlHosts', 'blockedPatterns']);
 
 export function resolvePolicy(env) {
   const raw = env.AHA_POLICY;
   if (raw === undefined || raw === '' || raw === 'full') return { default: 'allow' };
   if (raw === 'readonly') return { default: 'deny', allow: [...READONLY_TOOLS] };
+  if (raw === 'interactive') return { default: 'ask' };
 
   const file = path.resolve(process.cwd(), raw);
   let text;
@@ -63,19 +66,22 @@ function validatePolicyDoc(doc) {
   for (const key of Object.keys(doc)) {
     if (!KNOWN_KEYS.has(key)) {
       throw new Error(
-        `unknown policy key "${key}" (expected: default, allow, deny, urlHosts, blockedPatterns)`,
+        `unknown policy key "${key}" (expected: default, allow, deny, ask, urlHosts, blockedPatterns)`,
       );
     }
   }
   const policy = { default: 'allow' };
   if (doc.default !== undefined) {
-    if (doc.default !== 'allow' && doc.default !== 'deny') {
-      throw new Error(`policy "default" must be "allow" or "deny", got ${JSON.stringify(doc.default)}`);
+    if (doc.default !== 'allow' && doc.default !== 'deny' && doc.default !== 'ask') {
+      throw new Error(
+        `policy "default" must be "allow" or "deny" (or "ask"), got ${JSON.stringify(doc.default)}`,
+      );
     }
     policy.default = doc.default;
   }
   if (doc.allow !== undefined) policy.allow = stringList(doc.allow, 'allow');
   if (doc.deny !== undefined) policy.deny = stringList(doc.deny, 'deny');
+  if (doc.ask !== undefined) policy.ask = stringList(doc.ask, 'ask');
   if (doc.urlHosts !== undefined) {
     if (doc.urlHosts === null || typeof doc.urlHosts !== 'object' || Array.isArray(doc.urlHosts)) {
       throw new Error('policy "urlHosts" must be an object with optional "block" and "allow" string arrays');
@@ -126,28 +132,45 @@ function stringList(value, label) {
 }
 
 /**
- * Decide whether a tool call may be forwarded. Decision order:
- *   1. name on the deny list          -> deny
- *   2. name on the allow list         -> allow (rules in step 4 still apply)
- *   3. otherwise the default decides  -> allow or deny
- *   4. urlHosts + blockedPatterns     -> deny on first match, regardless of
- *      steps 2/3 having allowed the call
+ * Decide whether a tool call may be forwarded. Decision order (hard blocks
+ * come BEFORE ask — never prompt a human about something policy forbids):
+ *   1. name on the deny list        -> deny
+ *   2. urlHosts.block match         -> deny
+ *   3. blockedPatterns match        -> deny
+ *   4. name on the ask list         -> ask (human approves)
+ *   5. name on the allow list       -> allow
+ *   6. otherwise the default decides-> allow | deny | ask
+ *   7. urlHosts.allow restriction   -> deny if a URL host is not listed
+ *      (only reached when steps 5/6 allowed the call)
  */
 export function checkCall(policy, name, args) {
   if ((policy.deny ?? []).includes(name)) {
     return { allowed: false, reason: 'tool is on the deny list' };
   }
-  if (!(policy.allow ?? []).includes(name) && policy.default === 'deny') {
-    return { allowed: false, reason: 'tool not on the allow list (default: deny)' };
-  }
-  const urlDenial = checkUrlHosts(policy.urlHosts, args);
-  if (urlDenial) return urlDenial;
+  const urlBlockDenial = checkUrlHostsBlock(policy.urlHosts, args);
+  if (urlBlockDenial) return urlBlockDenial;
   const serialized = JSON.stringify(args ?? {});
   for (const entry of policy.blockedPatterns ?? []) {
     if (new RegExp(entry.pattern).test(serialized)) {
       return { allowed: false, reason: entry.reason || 'argument matched blocked pattern' };
     }
   }
+  if ((policy.ask ?? []).includes(name)) {
+    return { ask: true, reason: 'tool requires approval' };
+  }
+  if ((policy.allow ?? []).includes(name)) {
+    return { allowed: true };
+  }
+  if (policy.default === 'deny') {
+    return { allowed: false, reason: 'tool not on the allow list (default: deny)' };
+  }
+  if (policy.default === 'ask') {
+    return { ask: true, reason: 'default policy requires approval' };
+  }
+  // Allowed by the allow list or default-allow: the URL allow-list
+  // restriction still applies.
+  const urlAllowDenial = checkUrlHostsAllow(policy.urlHosts, args);
+  if (urlAllowDenial) return urlAllowDenial;
   return { allowed: true };
 }
 
@@ -167,25 +190,42 @@ function hostMatches(host, entry) {
 // doesn't actually parse.
 const URL_TOKEN = /https?:\/\/[^\s"'`<>()\[\]{}|\\;,]+/gi;
 
-function checkUrlHosts(urlHosts, args) {
-  if (!urlHosts) return null;
-  const block = (urlHosts.block ?? []).map((h) => h.toLowerCase());
-  const allow = (urlHosts.allow ?? []).map((h) => h.toLowerCase());
-  if (block.length === 0 && allow.length === 0) return null;
-  for (const value of walkStrings(args ?? {})) {
-    for (const candidate of value.match(URL_TOKEN) ?? []) {
+// Every (string, parsedHost) pair found anywhere inside value.
+function* walkUrlHosts(value) {
+  for (const str of walkStrings(value ?? {})) {
+    for (const candidate of str.match(URL_TOKEN) ?? []) {
       let host;
       try {
         host = new URL(candidate).hostname.toLowerCase();
       } catch {
         continue; // looks like a URL but does not parse; nothing to gate
       }
-      if (block.some((entry) => hostMatches(host, entry))) {
-        return { allowed: false, reason: `url host "${host}" is blocked by policy` };
-      }
-      if (allow.length > 0 && !allow.some((entry) => hostMatches(host, entry))) {
-        return { allowed: false, reason: `url host "${host}" is not on the allow list` };
-      }
+      yield [str, host];
+    }
+  }
+}
+
+// Hard block: deny when any argument URL hits urlHosts.block.
+function checkUrlHostsBlock(urlHosts, args) {
+  if (!urlHosts) return null;
+  const block = (urlHosts.block ?? []).map((h) => h.toLowerCase());
+  if (block.length === 0) return null;
+  for (const [, host] of walkUrlHosts(args)) {
+    if (block.some((entry) => hostMatches(host, entry))) {
+      return { allowed: false, reason: `url host "${host}" is blocked by policy` };
+    }
+  }
+  return null;
+}
+
+// Soft restriction: deny when an allow list exists and a URL host is off it.
+function checkUrlHostsAllow(urlHosts, args) {
+  if (!urlHosts) return null;
+  const allow = (urlHosts.allow ?? []).map((h) => h.toLowerCase());
+  if (allow.length === 0) return null;
+  for (const [, host] of walkUrlHosts(args)) {
+    if (!allow.some((entry) => hostMatches(host, entry))) {
+      return { allowed: false, reason: `url host "${host}" is not on the allow list` };
     }
   }
   return null;

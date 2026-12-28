@@ -77,10 +77,19 @@ Lessons from actually driving a real Chrome through the extension:
 The trust layer (policy gating + journal in `aha-mcp`) is deliberately simple and
 static. What it does **not** do — and what would have to be built for each:
 
-- **No interactive human-in-the-loop prompting.** Denials are static: a call is
-  allowed or refused by the policy, full stop. An "ask" mode (prompt a human when a
-  call hits a gray zone) would need MCP elicitation or a pending-call queue the
-  harness can answer — that's the next milestone, not a config flag.
+- **Approvals are whole-call, one decision at a time.** Ask mode holds a call and
+  asks a human to approve or deny *that specific call* — there are no conditional
+  rules ("auto-approve navigations to `app.example`"), no batch decisions, and no
+  remembered grants: the next identical call asks again.
+- **The native channel needs an elicitation-capable client.** Harnesses that don't
+  advertise form-elicitation support fall back to the local HTTP endpoint (when
+  `AHA_ASK_PORT` is set) or fail closed; either way there is no push notification —
+  a human has to be watching the client UI or polling `GET /pending`.
+- **The approval endpoint is loopback-only and unauthenticated**, like the daemon
+  itself: approvals must come from the same machine. No TLS, no token, no remote
+  approvers.
+- **Timeouts deny.** An undecided call expires after `AHA_ASK_TIMEOUT` (default
+  300 s) and is refused; there is no per-tool "auto-approve on timeout" default.
 - **No DOM-level heuristics.** Nothing inspects snapshot output for card-number or
   DOB-shaped fields; guards only see what's *in the tool arguments*. A call that
   types a number into a field labeled "Card number" passes any argument-based guard
