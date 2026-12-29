@@ -360,6 +360,45 @@ detected platform (mainly for testing).
   costs at most one stderr line and never hangs, delays, or crashes the
   approval flow — and the proxy may exit while a toast is still on screen.
 
+### Snapshot redaction (opt-in)
+
+Policy decides what the browser may *do*; redaction decides what the model may
+*see*. With `AHA_REDACT=on` on the **proxy** (`aha-mcp`) side, tool result text
+is masked for sensitive-data shapes before it crosses the MCP boundary.
+Default off, like the journal and the notification — unset means
+byte-identical behavior.
+
+- **Five built-in families**, applied in this order (blocks before their
+  innards):
+  1. **Private key blocks** — a full PEM block (`-----BEGIN … PRIVATE KEY-----`
+     through its matching `END`) becomes `[REDACTED:private-key]`; a BEGIN
+     without its END is left alone.
+  2. **Card numbers** — 13–19 digit runs in standard single space/hyphen
+     grouping, Luhn-checked: `[REDACTED:card]`. Invalid-Luhn runs, 12-digit
+     runs, 20+-digit runs, and unusual groupings (e.g. double spaces) pass
+     through untouched.
+  3. **API keys** — `sk-…`, AWS `AKIA…`, GitHub `ghp_` / `gho_` /
+     `github_pat_`, Slack `xox[baprs]-…`, Google `AIza…`, GitLab `glpat-…`:
+     `[REDACTED:apikey]`.
+  4. **IBANs** — uppercase, total length 15–34: `[REDACTED:iban]`.
+  5. **Bearer tokens** — `Bearer <token>` with a token of 16+ chars
+     (case-insensitive): `Bearer [REDACTED:token]`.
+- **Uniform rule.** The mask applies to ALL text results: forwarded daemon
+  results, the three observation tools' formatted output, and daemon error
+  text (Playwright errors quote URLs, and URLs carry tokens). Network-failure
+  texts (`cannot reach aha-daemon …`) carry no page data and are deliberately
+  left unmasked. Image parts pass through untouched.
+- **View filtering, not destruction.** Only the proxy's outgoing text changes:
+  the daemon, the journal and the page itself keep the raw values. The point
+  is protecting the *model's context* — what it can read, repeat, or steer
+  into later arguments — not scrubbing your machine.
+- **Journal records the hits.** When a result is masked, its journal line
+  gains an additive `redacted: <hits>` field (absent otherwise, like the
+  `approval` field) — so you can audit how much was hidden without re-running
+  anything.
+- **Idempotent by construction.** The replacement labels match no family, so
+  re-running the mask on its own output changes nothing.
+
 Enforcement lives in the MCP proxy only: `aha-run` talks to the daemon directly and
 deliberately bypasses the policy (it's a human-driven tool, like curl). What this
 does **not** cover yet — whole-call approvals only, elicitation-capable clients for

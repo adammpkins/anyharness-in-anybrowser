@@ -327,8 +327,9 @@ test('no channel (no elicitation, no port): fails closed immediately', async () 
   const p = spawnProxy({ AHA_POLICY: askPolicyFile() });
   try {
     await p.waitForReady();
-    // Explicit default-off proof: AHA_NOTIFY unset -> banner says notify: off.
-    assert.match(p.getStderr(), /\[aha-mcp\] ready.*ask: off, notify: off/);
+    // Explicit default-off proof: AHA_NOTIFY / AHA_REDACT unset -> banner
+    // says notify: off, redact: off.
+    assert.match(p.getStderr(), /\[aha-mcp\] ready.*ask: off, notify: off, redact: off/);
     await p.initialize({}); // no elicitation capability, and no AHA_ASK_PORT
 
     const before = mock.callCount;

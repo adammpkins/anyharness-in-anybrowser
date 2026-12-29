@@ -203,12 +203,20 @@ export function createMockDaemon() {
       req.on('data', (c) => (body += c));
       req.on('end', () => {
         let out;
-        try {
-          const { name, arguments: args } = JSON.parse(body || '{}');
-          if (!name) throw new Error('missing "name"');
-          out = { ok: true, ...dispatch(name, args) };
-        } catch (e) {
-          out = { ok: false, error: e.message };
+        if (server.nextCallError !== null) {
+          // One-shot forced error (test knob): answer like a daemon-side tool
+          // failure and reset the knob for the next call.
+          const forced = server.nextCallError;
+          server.nextCallError = null;
+          out = { ok: false, error: forced };
+        } else {
+          try {
+            const { name, arguments: args } = JSON.parse(body || '{}');
+            if (!name) throw new Error('missing "name"');
+            out = { ok: true, ...dispatch(name, args) };
+          } catch (e) {
+            out = { ok: false, error: e.message };
+          }
         }
         res.writeHead(out.ok ? 200 : 500, { 'content-type': 'application/json' });
         res.end(JSON.stringify(out));
@@ -223,6 +231,13 @@ export function createMockDaemon() {
   // policy-denied calls never reach the daemon). GET /page-state does NOT
   // count — it is a page-state probe, not a tool call.
   server.callCount = 0;
+  // Test knob for POST /call (set from tests on the returned server):
+  //   nextCallError — when set to a string, the NEXT POST /call answers
+  //                   500 { ok:false, error:<that string> } (like a
+  //                   daemon-side tool failure) and the knob resets to
+  //                   null (one-shot). Default null: normal dispatch,
+  //                   byte-identical to before the knob existed.
+  server.nextCallError = null;
   // Test knobs for GET /page-state (set from tests on the returned server):
   //   pageState         — { url, title } the mock reports; set null to
   //                        simulate "no open tab" (route answers 503).

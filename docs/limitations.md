@@ -151,3 +151,20 @@ static. What it does **not** do — and what would have to be built for each:
 - **The journal stores sanitized arguments verbatim.** Sanitization drops image
   payloads and trims bulk, but text args land as-is. If your arguments routinely
   contain secrets, pair the journal with `blockedPatterns` (or keep it off).
+- **Redaction knows only its built-in patterns.** `AHA_REDACT` masks a fixed set
+  of shapes (cards, IBANs, a handful of API-key prefixes, bearer tokens, PEM
+  blocks); there is no way to add custom patterns in v1.
+- **Redaction trades false positives for recall.** Any Luhn-valid random digit
+  run passes the card check at roughly 10%, so a long order ID can occasionally
+  be masked. The cost is bounded: masked text appears only in the model's view
+  — the daemon, journal and page keep the raw value.
+- **Redaction covers results only.** Tool *arguments* and the ask-flow preview
+  are not masked: a secret typed into a field still travels to the browser and
+  still shows in an approval prompt. Pair with `blockedPatterns` if you need a
+  shape kept out of the browser entirely.
+- **Card masking assumes standard formatting.** Single space or hyphen grouping
+  is covered; double spaces, mixed separators, or other unusual groupings slip
+  through unmasked.
+- **Redaction is the proxy's outgoing view, not a scrub.** The daemon, the
+  journal and the browser still hold the raw values — redaction protects the
+  model's context, not your machine.

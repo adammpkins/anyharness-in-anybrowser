@@ -19,8 +19,11 @@
 // (checked live via the daemon's GET /page-state); otherwise they are held
 // for a human decision (MCP elicitation, else a local HTTP approval endpoint,
 // else denied — fail closed). Hard blocks (deny list, blocked hosts, blocked
-// patterns) always beat grants. See src/mcp/policy.mjs, src/mcp/approval.mjs
-// and src/mcp/journal.mjs.
+// patterns) always beat grants. With AHA_REDACT=on, tool result text is
+// additionally masked for sensitive-data shapes (card numbers, IBANs, API
+// keys, bearer tokens, private key blocks) before it reaches the model —
+// a view filter over the proxy's outgoing text only. See src/mcp/policy.mjs,
+// src/mcp/approval.mjs, src/mcp/journal.mjs and src/redact.mjs.
 //
 // Usage: aha-mcp             # or: node src/mcp/server.mjs
 //
@@ -33,6 +36,9 @@
 //   AHA_ASK_TIMEOUT — seconds a held "ask" call waits for a human (default 300)
 //   AHA_NOTIFY      — "on" enables an OS toast when a call is held for approval (default off)
 //   AHA_NOTIFY_PLATFORM — override the detected platform for the toast backend (testing)
+//   AHA_REDACT      — "on" masks sensitive-data shapes (cards, IBANs, API keys,
+//                     bearer tokens, private key blocks) in tool results before
+//                     they reach the model; identity no-op when unset (default off)
 //
 // Wire format (must match src/daemon.mjs exactly):
 //   GET  /tools       -> bare JSON array of { name, description, inputSchema }
@@ -60,6 +66,7 @@ import { resolvePolicy, checkCall, shouldRefetchTools, matchGrant } from './poli
 import { createJournal, sanitizeArgs } from './journal.mjs';
 import { createApprover } from './approval.mjs';
 import { createNotifier } from './notify.mjs';
+import { redactText, redactContent } from '../redact.mjs';
 
 const BASE = process.env.AHA_DAEMON_URL || 'http://127.0.0.1:7788';
 
@@ -115,6 +122,11 @@ const askLabel = askPort === null ? 'off' : `port ${askPort}, timeout ${askTimeo
 const notifyOn = ['on', '1', 'true'].includes(String(process.env.AHA_NOTIFY ?? '').trim().toLowerCase());
 const notifyPlatform = process.env.AHA_NOTIFY_PLATFORM || process.platform;
 const notifier = createNotifier({ enabled: notifyOn, platform: notifyPlatform, log: console.error });
+
+// Opt-in snapshot redaction (see src/redact.mjs): mask sensitive-data shapes
+// in tool results before they reach the model. Identity no-op when off —
+// the daemon, journal and page keep the raw values either way.
+const redactOn = ['on', '1', 'true'].includes(String(process.env.AHA_REDACT ?? '').trim().toLowerCase());
 
 // --- startup: learn the daemon's tool list ----------------------------------
 
@@ -352,6 +364,8 @@ async function runDownloadsCall(tool, args, approval) {
       args: sanitizeArgs(args ?? {}),
       ...(approval ? { approval } : {}),
     });
+    // Network-failure text carries no page data — deliberately left
+    // UNREDACTED even when AHA_REDACT is on.
     return {
       content: [
         {
@@ -368,18 +382,13 @@ async function runDownloadsCall(tool, args, approval) {
   } catch {
     body = { ok: false, error: `http ${r.status}: non-JSON response` };
   }
-  journal.record({
-    ts: new Date().toISOString(),
-    tool,
-    ok: body.ok === true,
-    isError: false,
-    ms: Date.now() - startedAt,
-    args: sanitizeArgs(args ?? {}),
-    ...(approval ? { approval } : {}),
-  });
+  // Build the result BEFORE the journal record so the record can carry the
+  // additive redacted field (present only when hits > 0).
+  let result;
+  let redactedHits = 0;
   if (body.ok !== true) {
     if (r.status === 503) {
-      return {
+      result = {
         content: [
           {
             type: 'text',
@@ -388,13 +397,34 @@ async function runDownloadsCall(tool, args, approval) {
         ],
         isError: true,
       };
+    } else {
+      result = {
+        content: [{ type: 'text', text: `aha-daemon error: ${body.error ?? JSON.stringify(body)}` }],
+        isError: true,
+      };
     }
-    return {
-      content: [{ type: 'text', text: `aha-daemon error: ${body.error ?? JSON.stringify(body)}` }],
-      isError: true,
-    };
+  } else {
+    // Success: the formatted listing is the proxy's outgoing view — mask
+    // sensitive-data shapes when AHA_REDACT is on (identity no-op when off).
+    let text = formatDownloads(body);
+    if (redactOn) {
+      const masked = redactText(text);
+      redactedHits = masked.hits;
+      text = masked.text;
+    }
+    result = { content: [{ type: 'text', text }], isError: false };
   }
-  return { content: [{ type: 'text', text: formatDownloads(body) }], isError: false };
+  journal.record({
+    ts: new Date().toISOString(),
+    tool,
+    ok: body.ok === true,
+    isError: false,
+    ms: Date.now() - startedAt,
+    args: sanitizeArgs(args ?? {}),
+    ...(approval ? { approval } : {}),
+    ...(redactedHits > 0 ? { redacted: redactedHits } : {}),
+  });
+  return result;
 }
 
 // aha_list_tasks / aha_task_runs call paths: same journal shape as a forwarded
@@ -415,6 +445,8 @@ async function runTasksCall(tool, args, approval) {
       args: sanitizeArgs(args ?? {}),
       ...(approval ? { approval } : {}),
     });
+    // Network-failure text carries no page data — deliberately left
+    // UNREDACTED even when AHA_REDACT is on.
     return {
       content: [
         {
@@ -431,18 +463,13 @@ async function runTasksCall(tool, args, approval) {
   } catch {
     body = { ok: false, error: `http ${r.status}: non-JSON response` };
   }
-  journal.record({
-    ts: new Date().toISOString(),
-    tool,
-    ok: body.ok === true,
-    isError: false,
-    ms: Date.now() - startedAt,
-    args: sanitizeArgs(args ?? {}),
-    ...(approval ? { approval } : {}),
-  });
+  // Build the result BEFORE the journal record so the record can carry the
+  // additive redacted field (present only when hits > 0).
+  let result;
+  let redactedHits = 0;
   if (body.ok !== true) {
     if (r.status === 503) {
-      return {
+      result = {
         content: [
           {
             type: 'text',
@@ -451,13 +478,34 @@ async function runTasksCall(tool, args, approval) {
         ],
         isError: true,
       };
+    } else {
+      result = {
+        content: [{ type: 'text', text: `aha-daemon error: ${body.error ?? JSON.stringify(body)}` }],
+        isError: true,
+      };
     }
-    return {
-      content: [{ type: 'text', text: `aha-daemon error: ${body.error ?? JSON.stringify(body)}` }],
-      isError: true,
-    };
+  } else {
+    // Success: the formatted listing is the proxy's outgoing view — mask
+    // sensitive-data shapes when AHA_REDACT is on (identity no-op when off).
+    let text = formatTasks(body);
+    if (redactOn) {
+      const masked = redactText(text);
+      redactedHits = masked.hits;
+      text = masked.text;
+    }
+    result = { content: [{ type: 'text', text }], isError: false };
   }
-  return { content: [{ type: 'text', text: formatTasks(body) }], isError: false };
+  journal.record({
+    ts: new Date().toISOString(),
+    tool,
+    ok: body.ok === true,
+    isError: false,
+    ms: Date.now() - startedAt,
+    args: sanitizeArgs(args ?? {}),
+    ...(approval ? { approval } : {}),
+    ...(redactedHits > 0 ? { redacted: redactedHits } : {}),
+  });
+  return result;
 }
 
 async function runTaskRunsCall(tool, args, approval) {
@@ -479,6 +527,8 @@ async function runTaskRunsCall(tool, args, approval) {
       args: sanitizeArgs(args ?? {}),
       ...(approval ? { approval } : {}),
     });
+    // Network-failure text carries no page data — deliberately left
+    // UNREDACTED even when AHA_REDACT is on.
     return {
       content: [
         {
@@ -495,18 +545,13 @@ async function runTaskRunsCall(tool, args, approval) {
   } catch {
     body = { ok: false, error: `http ${r.status}: non-JSON response` };
   }
-  journal.record({
-    ts: new Date().toISOString(),
-    tool,
-    ok: body.ok === true,
-    isError: false,
-    ms: Date.now() - startedAt,
-    args: sanitizeArgs(args ?? {}),
-    ...(approval ? { approval } : {}),
-  });
+  // Build the result BEFORE the journal record so the record can carry the
+  // additive redacted field (present only when hits > 0).
+  let result;
+  let redactedHits = 0;
   if (body.ok !== true) {
     if (r.status === 503) {
-      return {
+      result = {
         content: [
           {
             type: 'text',
@@ -515,13 +560,34 @@ async function runTaskRunsCall(tool, args, approval) {
         ],
         isError: true,
       };
+    } else {
+      result = {
+        content: [{ type: 'text', text: `aha-daemon error: ${body.error ?? JSON.stringify(body)}` }],
+        isError: true,
+      };
     }
-    return {
-      content: [{ type: 'text', text: `aha-daemon error: ${body.error ?? JSON.stringify(body)}` }],
-      isError: true,
-    };
+  } else {
+    // Success: the formatted run log is the proxy's outgoing view — mask
+    // sensitive-data shapes when AHA_REDACT is on (identity no-op when off).
+    let text = formatTaskRuns(body);
+    if (redactOn) {
+      const masked = redactText(text);
+      redactedHits = masked.hits;
+      text = masked.text;
+    }
+    result = { content: [{ type: 'text', text }], isError: false };
   }
-  return { content: [{ type: 'text', text: formatTaskRuns(body) }], isError: false };
+  journal.record({
+    ts: new Date().toISOString(),
+    tool,
+    ok: body.ok === true,
+    isError: false,
+    ms: Date.now() - startedAt,
+    args: sanitizeArgs(args ?? {}),
+    ...(approval ? { approval } : {}),
+    ...(redactedHits > 0 ? { redacted: redactedHits } : {}),
+  });
+  return result;
 }
 
 // Pass the daemon's tools through verbatim (name, description, inputSchema),
@@ -652,6 +718,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       args: sanitizeArgs(args ?? {}),
       ...(approval ? { approval } : {}),
     });
+    // Network-failure text carries no page data — deliberately left
+    // UNREDACTED even when AHA_REDACT is on.
     return {
       content: [
         {
@@ -668,6 +736,33 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   } catch {
     body = { ok: false, error: `http ${r.status}: non-JSON response` };
   }
+  // Build the result BEFORE the journal record so the record can carry the
+  // additive redacted field (present only when hits > 0). Snapshot redaction
+  // (opt-in AHA_REDACT) masks the proxy's outgoing view — the daemon, journal
+  // and page keep the raw values. Identity no-op when off.
+  let result;
+  let redactedHits = 0;
+  if (body.ok !== true) {
+    const errText = `aha-daemon error: ${body.error ?? JSON.stringify(body)}`;
+    // Playwright errors quote URLs, and URLs carry tokens — daemon error
+    // text is masked like any result text when redaction is on.
+    const masked = redactOn ? redactText(errText) : null;
+    redactedHits = masked ? masked.hits : 0;
+    result = {
+      content: [{ type: 'text', text: masked ? masked.text : errText }],
+      isError: true,
+    };
+  } else {
+    // Daemon text parts are plain strings; wrap them as MCP text content.
+    // Image parts are already MCP-shaped objects and pass through intact
+    // (redactContent forwards non-text parts by reference).
+    const content = (body.content ?? []).map((c) =>
+      typeof c === 'string' ? { type: 'text', text: c } : c,
+    );
+    const rc = redactOn ? redactContent(content) : { parts: content, hits: 0 };
+    redactedHits = rc.hits;
+    result = { content: rc.parts, isError: !!body.isError };
+  }
   journal.record({
     ts: new Date().toISOString(),
     tool: name,
@@ -676,19 +771,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     ms: Date.now() - startedAt,
     args: sanitizeArgs(args ?? {}),
     ...(approval ? { approval } : {}),
+    ...(redactedHits > 0 ? { redacted: redactedHits } : {}),
   });
-  if (body.ok !== true) {
-    return {
-      content: [{ type: 'text', text: `aha-daemon error: ${body.error ?? JSON.stringify(body)}` }],
-      isError: true,
-    };
-  }
-  // Daemon text parts are plain strings; wrap them as MCP text content.
-  // Image parts are already MCP-shaped objects and pass through intact.
-  const content = (body.content ?? []).map((c) =>
-    typeof c === 'string' ? { type: 'text', text: c } : c,
-  );
-  return { content, isError: !!body.isError };
+  return result;
 });
 
 // Exit promptly when the client disconnects (stdin closes).
@@ -702,5 +787,5 @@ await server.connect(transport);
 // banner describes a final state; on loopback this resolves in milliseconds.
 await approver.httpReady;
 console.error(
-  `[aha-mcp] ready, proxying ${daemonTools.length} daemon tools (+ aha_list_downloads, aha_list_tasks, aha_task_runs) from ${BASE} (policy: ${policyLabel}, journal: ${journalPath || 'off'}, ask: ${askLabel}, notify: ${notifyOn ? 'on' : 'off'})`,
+  `[aha-mcp] ready, proxying ${daemonTools.length} daemon tools (+ aha_list_downloads, aha_list_tasks, aha_task_runs) from ${BASE} (policy: ${policyLabel}, journal: ${journalPath || 'off'}, ask: ${askLabel}, notify: ${notifyOn ? 'on' : 'off'}, redact: ${redactOn ? 'on' : 'off'})`,
 );

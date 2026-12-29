@@ -140,6 +140,7 @@ That's it. Next session, next harness — same tab.
 | `AHA_ASK_TIMEOUT` | `300` | Seconds a held "ask" call waits for a human decision before failing closed | `aha-mcp` |
 | `AHA_NOTIFY` | off | `off` \| `on` — OS toast when a call is held for a human approval; default off, fire-and-forget (never affects the decision) | `aha-mcp` |
 | `AHA_NOTIFY_PLATFORM` | detected platform | Override the platform used to pick the notification backend (mainly for testing) | `aha-mcp` |
+| `AHA_REDACT` | off | `off` \| `on` — proxy-side masking of sensitive-data shapes (card numbers, IBANs, API keys, bearer tokens, private key blocks) in tool results before they reach the model; identity no-op when unset | `aha-mcp` |
 
 ## Guardrails
 
@@ -152,7 +153,11 @@ local endpoint when `AHA_ASK_PORT` is set); `AHA_JOURNAL=path` logs each call
 sanitized. Per-origin grants in a custom policy auto-approve ask verdicts while
 the browser sits on a trusted origin. With `AHA_NOTIFY=on`, a pending approval
 also pops an OS toast — an observation-only side effect of the ask flow that
-never affects the decision. Custom policies are JSON files:
+never affects the decision. With `AHA_REDACT=on`, tool result text is
+additionally masked for sensitive-data shapes (cards, IBANs, API keys, bearer
+tokens, private key blocks) before it reaches the model — a view filter over
+the proxy's outgoing text only; the daemon, journal and page keep the raw
+values. Custom policies are JSON files:
 
 ```json
 { "default": "ask", "allow": ["browser_snapshot"], "deny": ["browser_evaluate"] }

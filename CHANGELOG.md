@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Snapshot redaction (opt-in): `aha-mcp` can mask sensitive-data shapes in
+  tool results before they reach the model — `AHA_REDACT=on` (default off;
+  unset means byte-identical behavior). Five built-in families, applied in
+  this order: private key blocks (`[REDACTED:private-key]`), Luhn-checked
+  card numbers of 13–19 digits in standard single space/hyphen grouping
+  (`[REDACTED:card]`), API keys (`sk-…`, AWS `AKIA…`, GitHub `ghp_` / `gho_` /
+  `github_pat_…`, Slack `xox[baprs]-…`, Google `AIza…`, GitLab `glpat-…` →
+  `[REDACTED:apikey]`), uppercase IBANs of total length 15–34
+  (`[REDACTED:iban]`), and bearer tokens with a token of 16+ chars
+  (`Bearer [REDACTED:token]`). Uniform rule: every text result — forwarded
+  daemon results, the observation tools' output, and daemon error text
+  (Playwright errors quote URLs, and URLs carry tokens); network-failure
+  texts and image parts pass through unmasked. This is view filtering, not
+  destruction: the daemon, the journal and the page keep the raw values —
+  only the proxy's outgoing text changes. A masked result's journal line
+  gains an additive `redacted: <hits>` field (absent otherwise, like
+  `approval`), and the ready banner grows a `redact: on|off` segment. Docs:
+  new capabilities section, five honest limitations, and an examples block.
+
 - Scheduled tasks: `aha-daemon` can run owner-authored browser actions on a
   clock — `AHA_SCHEDULE_FILE` (opt-in; off unless set, never created; a
   missing or invalid file warns and disables the feature, never crashes).

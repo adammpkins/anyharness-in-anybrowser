@@ -189,8 +189,9 @@ aha-mcp
 What you get:
 
 - The ready banner names the mode: `[aha-mcp] ready, proxying 21 daemon tools
-  (+ aha_list_downloads) from http://127.0.0.1:7788 (policy: custom, journal:
-  C:/path/to/session.jsonl, ask: off, notify: off)`.
+  (+ aha_list_downloads, aha_list_tasks, aha_task_runs) from
+  http://127.0.0.1:7788 (policy: custom, journal: C:/path/to/session.jsonl,
+  ask: off, notify: off, redact: off)`.
 - A denied call comes back as `isError: true` with text like
   `aha-mcp policy: browser_navigate denied — url host "sub.bank.example" is blocked
   by policy`, and the daemon never sees it.
@@ -359,6 +360,45 @@ What you get:
   grant is considered, on a trusted origin or not.
 - The daemon must be recent enough to have `GET /page-state`; an older daemon 404s
   and grants stay silently inactive until it's restarted.
+
+### Masking secrets in results
+
+Scenario: the page you're driving displays account data (a banking dashboard, an
+admin panel), and you'd rather the model never see the raw numbers. Set
+`AHA_REDACT=on` on the proxy side — alongside any policy/journal config:
+
+```powershell
+$env:AHA_REDACT = "on"
+aha-mcp
+```
+
+bash equivalent:
+
+```sh
+export AHA_REDACT="on"
+aha-mcp
+```
+
+What you get:
+
+- The ready banner pins the state (`… ask: off, notify: off, redact: on)`).
+- Every text result is masked before it reaches the model — forwarded daemon
+  results, observation-tool output, and daemon error text alike:
+
+  ```
+  # before (what the daemon returns)
+  - generic [ref=e18] "Card on file: 4242 4242 4242 4242"
+
+  # after (what the model sees)
+  - generic [ref=e18] "Card on file: [REDACTED:card]"
+  ```
+
+- This is view filtering, not destruction: the daemon, the journal and the page
+  keep the raw values — only the proxy's outgoing text changes. Five shapes are
+  masked (cards, IBANs, API keys, bearer tokens, private key blocks); a masked
+  call's journal line carries a `redacted: <hits>` count. See
+  [capabilities](capabilities.md#snapshot-redaction-opt-in) for the full rules
+  and [limitations](limitations.md#not-yet) for the honest edges.
 
 ## 6. Watching downloads
 
