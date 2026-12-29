@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- `aha-mcp` opt-in OS notifications for pending approvals: `AHA_NOTIFY=on`
+  (default off; `on|1|true` accepted) makes the proxy pop an OS toast each
+  time a call is held for a human decision — right before the elicitation
+  prompt goes out, or when a call lands on the local approval endpoint. Grant
+  auto-approvals, hard denials, resolutions and expiries stay silent
+  (pending only). Zero dependencies: it shells out to the stock platform
+  notifier (Windows PowerShell `NotifyIcon` balloon, macOS `osascript`, Linux
+  `notify-send`) via `node:child_process`; `AHA_NOTIFY_PLATFORM` overrides
+  the detected platform (mainly for testing). Fire-and-forget: unsupported
+  platforms and missing binaries cost one stderr line per process
+  (`[aha-mcp] notify: no backend for platform <p>` /
+  `[aha-mcp] notify: <cmd> failed to start (<code>)`) and never hang, delay,
+  or crash the approval flow; the spawn runs detached + unref'ed so the proxy
+  may exit while a toast is still up. The toast carries the tool name, the
+  same sanitized preview as the journal, and a channel hint (clipped to
+  64/160 chars). New module `src/mcp/notify.mjs` (pure `buildCommand` +
+  injectable-spawn `createNotifier`); `approval.mjs` gains an optional
+  `notifier` (no other behavior change); the ready banner's parenthesized
+  suffix gains `, notify: on|off`.
+- Tests: `test/notify.test.mjs` (unit: exact argv per backend incl.
+  AppleScript/PowerShell escaping, clipping, no-backend and spawn-error
+  logging once-per-instance, never-throws — all with an injected fake spawn,
+  nothing real spawned) plus ask-proxy integration cases proving both hooks
+  fire and the flow is unaffected, using the deterministic
+  `AHA_NOTIFY_PLATFORM=freebsd` no-backend marker (deterministic on any
+  machine), and pinning `notify: off` in the default-off banner assertion.
+- Docs: README (env rows + observation-only guardrail note), capabilities
+  ("OS notifications"), limitations (interactive-desktop requirement,
+  `notify-send` on PATH, pending-only, plain-local-text content), examples
+  ("Getting pinged for approvals" + updated banner sample).
+
 - Download awareness: `aha-daemon` can watch a directory for finished
   downloads — `AHA_DOWNLOAD_DIR` (opt-in; off unless set, never created; a
   missing or invalid path warns and disables the feature). It polls every 2 s,

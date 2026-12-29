@@ -189,7 +189,7 @@ What you get:
 
 - The ready banner names the mode: `[aha-mcp] ready, proxying 21 daemon tools
   (+ aha_list_downloads) from http://127.0.0.1:7788 (policy: custom, journal:
-  C:/path/to/session.jsonl, ask: off)`.
+  C:/path/to/session.jsonl, ask: off, notify: off)`.
 - A denied call comes back as `isError: true` with text like
   `aha-mcp policy: browser_navigate denied — url host "sub.bank.example" is blocked
   by policy`, and the daemon never sees it.
@@ -264,6 +264,46 @@ Notes:
   closed, never open.
 - Approved *and* denied ask-path calls both land in the journal with an
   `approval: { channel, outcome, waitedMs, note? }` field.
+
+### Getting pinged for approvals
+
+Scenario: you walk away from the terminal and don't want to miss the moment a
+call is held for your approval. Enable OS notifications on the **proxy** side
+(default off; the toast is fire-and-forget and never affects the decision):
+
+PowerShell:
+
+```powershell
+$env:AHA_NOTIFY = "on"
+# $env:AHA_NOTIFY_PLATFORM = "win32"   # optional — override the detected platform
+aha-mcp
+```
+
+bash equivalent:
+
+```sh
+export AHA_NOTIFY="on"
+# export AHA_NOTIFY_PLATFORM="linux"   # optional — override the detected platform
+aha-mcp
+```
+
+Each time a call is held for a human decision — elicitation prompt or local
+endpoint — the OS pops a toast like this:
+
+```
+aha-mcp: approval pending
+browser_click — {"ref":"e42"}
+respond in your MCP harness
+```
+
+(On the HTTP channel the last line is instead
+`open http://127.0.0.1:<port>/pending`.) Grant auto-approvals, hard denials,
+resolutions and expiries stay silent — pending only. On a machine without a
+backend (or a headless session) you get one stderr line,
+`[aha-mcp] notify: no backend for platform <p>`, and nothing else. The
+platform override is handy for testing the wiring without a desktop:
+`AHA_NOTIFY=on AHA_NOTIFY_PLATFORM=freebsd aha-mcp` logs exactly that marker
+line when a call is held.
 
 ### Trusting a site
 

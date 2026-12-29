@@ -137,6 +137,8 @@ That's it. Next session, next harness — same tab.
 | `AHA_TOOLS_TTL` | `300` | Seconds before `aha-mcp` re-fetches the daemon's tool list | `aha-mcp` |
 | `AHA_ASK_PORT` | off | Port for the local approval endpoint (`GET /pending`, `POST /decide`), bound to loopback only; unset = off | `aha-mcp` |
 | `AHA_ASK_TIMEOUT` | `300` | Seconds a held "ask" call waits for a human decision before failing closed | `aha-mcp` |
+| `AHA_NOTIFY` | off | `off` \| `on` — OS toast when a call is held for a human approval; default off, fire-and-forget (never affects the decision) | `aha-mcp` |
+| `AHA_NOTIFY_PLATFORM` | detected platform | Override the platform used to pick the notification backend (mainly for testing) | `aha-mcp` |
 
 ## Guardrails
 
@@ -146,7 +148,9 @@ tools (including `aha_list_downloads`, the proxy-side download listing);
 `interactive` holds every call for a human approval (MCP elicitation, or the
 local endpoint when `AHA_ASK_PORT` is set); `AHA_JOURNAL=path` logs each call
 sanitized. Per-origin grants in a custom policy auto-approve ask verdicts while
-the browser sits on a trusted origin. Custom policies are JSON files:
+the browser sits on a trusted origin. With `AHA_NOTIFY=on`, a pending approval
+also pops an OS toast — an observation-only side effect of the ask flow that
+never affects the decision. Custom policies are JSON files:
 
 ```json
 { "default": "ask", "allow": ["browser_snapshot"], "deny": ["browser_evaluate"] }

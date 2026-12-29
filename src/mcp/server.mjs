@@ -28,6 +28,8 @@
 //   AHA_TOOLS_TTL   — seconds before the daemon tool list is re-fetched (default 300)
 //   AHA_ASK_PORT    — port for the local approval endpoint (off unless set; loopback only)
 //   AHA_ASK_TIMEOUT — seconds a held "ask" call waits for a human (default 300)
+//   AHA_NOTIFY      — "on" enables an OS toast when a call is held for approval (default off)
+//   AHA_NOTIFY_PLATFORM — override the detected platform for the toast backend (testing)
 //
 // Wire format (must match src/daemon.mjs exactly):
 //   GET  /tools       -> bare JSON array of { name, description, inputSchema }
@@ -50,6 +52,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { resolvePolicy, checkCall, shouldRefetchTools, matchGrant } from './policy.mjs';
 import { createJournal, sanitizeArgs } from './journal.mjs';
 import { createApprover } from './approval.mjs';
+import { createNotifier } from './notify.mjs';
 
 const BASE = process.env.AHA_DAEMON_URL || 'http://127.0.0.1:7788';
 
@@ -98,6 +101,13 @@ if (askTimeoutRaw !== '') {
   askTimeoutSec = 300;
 }
 const askLabel = askPort === null ? 'off' : `port ${askPort}, timeout ${askTimeoutSec}s`;
+
+// Opt-in OS notifications for pending approvals (see src/mcp/notify.mjs).
+// Fire-and-forget by construction: a missing backend or binary can never
+// affect the approval flow.
+const notifyOn = ['on', '1', 'true'].includes(String(process.env.AHA_NOTIFY ?? '').trim().toLowerCase());
+const notifyPlatform = process.env.AHA_NOTIFY_PLATFORM || process.platform;
+const notifier = createNotifier({ enabled: notifyOn, platform: notifyPlatform, log: console.error });
 
 // --- startup: learn the daemon's tool list ----------------------------------
 
@@ -150,6 +160,7 @@ const approver = createApprover({
   httpPort: askPort,
   timeoutMs: askTimeoutSec * 1000,
   log: (line) => console.error(line),
+  notifier,
 });
 
 // Short, sanitized, human-readable rendering of the call arguments for the
@@ -474,5 +485,5 @@ await server.connect(transport);
 // banner describes a final state; on loopback this resolves in milliseconds.
 await approver.httpReady;
 console.error(
-  `[aha-mcp] ready, proxying ${daemonTools.length} daemon tools (+ aha_list_downloads) from ${BASE} (policy: ${policyLabel}, journal: ${journalPath || 'off'}, ask: ${askLabel})`,
+  `[aha-mcp] ready, proxying ${daemonTools.length} daemon tools (+ aha_list_downloads) from ${BASE} (policy: ${policyLabel}, journal: ${journalPath || 'off'}, ask: ${askLabel}, notify: ${notifyOn ? 'on' : 'off'})`,
 );

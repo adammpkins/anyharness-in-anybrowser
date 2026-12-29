@@ -252,6 +252,35 @@ and parses the wrapped evaluate result (`title` may be null when absent). Daemon
 that predate the route answer 404, which the proxy treats as "no grant info" —
 grants stay inactive until the daemon is restarted.
 
+### OS notifications (opt-in)
+
+Waiting on a human is where agents go to die quietly, so the proxy can pop an
+OS toast the moment a call is held for a decision. It's opt-in — set
+`AHA_NOTIFY=on` on the **proxy** (`aha-mcp`) side; default off, like the
+journal and the approval endpoint. `AHA_NOTIFY_PLATFORM` overrides the
+detected platform (mainly for testing).
+
+- **Backends.** Zero dependencies: the proxy shells out to the stock platform
+  notifier — Windows: a PowerShell `NotifyIcon` balloon (System.Windows.Forms
+  ships with every install); macOS: `osascript display notification`; Linux:
+  `notify-send`. Any other platform has no backend: one stderr line
+  (`[aha-mcp] notify: no backend for platform <p>`, once per process) and
+  nothing else.
+- **Exactly when a toast fires.** Each time a human decision is requested —
+  i.e. when the approver actually goes to a channel: right before the
+  elicitation prompt goes out, or when a call lands on the local approval
+  endpoint. **Not** on grant auto-approvals (nobody is being asked), hard
+  denials, resolutions, or expiries — pending only, by design.
+- **What it says.** Title `aha-mcp: approval pending`, then the tool name,
+  the same sanitized preview the journal stores, and a channel hint
+  (`respond in your MCP harness`, or the `http://127.0.0.1:<port>/pending`
+  URL on the HTTP channel). Content is clipped (title ≤ 64 chars, body ≤ 160,
+  single ellipsis when cut).
+- **Fire-and-forget.** The spawn runs detached with stdio ignored and the
+  child unref'ed: a missing binary, a headless session, or a dead desktop
+  costs at most one stderr line and never hangs, delays, or crashes the
+  approval flow — and the proxy may exit while a toast is still on screen.
+
 Enforcement lives in the MCP proxy only: `aha-run` talks to the daemon directly and
 deliberately bypasses the policy (it's a human-driven tool, like curl). What this
 does **not** cover yet — whole-call approvals only, elicitation-capable clients for

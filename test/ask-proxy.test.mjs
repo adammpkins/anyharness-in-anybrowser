@@ -327,7 +327,8 @@ test('no channel (no elicitation, no port): fails closed immediately', async () 
   const p = spawnProxy({ AHA_POLICY: askPolicyFile() });
   try {
     await p.waitForReady();
-    assert.match(p.getStderr(), /\[aha-mcp\] ready.*ask: off/);
+    // Explicit default-off proof: AHA_NOTIFY unset -> banner says notify: off.
+    assert.match(p.getStderr(), /\[aha-mcp\] ready.*ask: off, notify: off/);
     await p.initialize({}); // no elicitation capability, and no AHA_ASK_PORT
 
     const before = mock.callCount;
@@ -337,6 +338,100 @@ test('no channel (no elicitation, no port): fails closed immediately', async () 
     assert.equal(result.isError, true);
     assert.match(result.content[0].text, /no approval channel/);
     assert.equal(mock.callCount, before, 'unapproved call must not reach the daemon');
+  } finally {
+    await p.kill();
+  }
+});
+
+// --- OS notifications (AHA_NOTIFY) -------------------------------------------
+// Deterministic on ANY machine: AHA_NOTIFY_PLATFORM=freebsd selects a platform
+// with no backend, so the assertion target is the one-line stderr marker
+// "no backend for platform freebsd" — never a real toast. The marker proves
+// the notifier hook fired; mock.callCount proves the flow was unaffected.
+
+/** Wait until `re` matches the child's stderr (the log line is guaranteed to
+ * be emitted once the corresponding pending state is observable; this only
+ * waits out pipe flush latency). */
+async function waitStderr(p, re, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!re.test(p.getStderr())) {
+    if (childExited(p)) throw new Error(`child exited before ${re} (stderr: ${p.getStderr().trim()})`);
+    if (Date.now() > deadline) throw new Error(`timeout waiting for ${re} (stderr: ${p.getStderr().trim() || '<empty>'})`);
+    await sleep(50);
+  }
+}
+
+function childExited(p) {
+  return p.child.exitCode !== null;
+}
+
+test('HTTP channel + AHA_NOTIFY=on (no backend): hook fires, banner says on, flow unaffected', async () => {
+  const port = await freePort();
+  const p = spawnProxy({
+    AHA_POLICY: askPolicyFile(),
+    AHA_ASK_PORT: String(port),
+    AHA_NOTIFY: 'on',
+    AHA_NOTIFY_PLATFORM: 'freebsd',
+  });
+  try {
+    await p.waitForReady();
+    assert.match(p.getStderr(), /\[aha-mcp\] ready.*ask: port \d+, timeout 300s, notify: on/);
+    await p.initialize({}); // NO elicitation capability -> HTTP channel
+
+    const before = mock.callCount;
+    const callPromise = p.rpc('tools/call', { name: 'fake_click_tool', arguments: { ref: 'e1' } });
+    // Wait until the held call shows up in /pending.
+    let pend;
+    for (let i = 0; i < 40; i++) {
+      pend = await (await fetch(`http://127.0.0.1:${port}/pending`)).json();
+      if (pend.pending.length === 1) break;
+      await sleep(50);
+    }
+    assert.equal(pend.pending.length, 1, 'held call must appear in /pending');
+    assert.match(p.getStderr(), /approval pending #\d+: fake_click_tool/);
+    // Hook B fired: the no-backend marker landed on stderr (once).
+    await waitStderr(p, /\[aha-mcp\] notify: no backend for platform freebsd/);
+    assert.equal((p.getStderr().match(/no backend for platform freebsd/g) || []).length, 1);
+
+    // Approve it: the missing backend changed nothing end to end.
+    const ok = await fetch(`http://127.0.0.1:${port}/decide`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: pend.pending[0].id, decision: 'approve' }),
+    });
+    assert.equal(ok.status, 200);
+    assert.deepEqual(await ok.json(), { ok: true });
+    const result = await callPromise;
+    assert.notEqual(result.isError, true);
+    assert.deepEqual(result.content, [{ type: 'text', text: 'clicked e1' }]);
+    assert.equal(mock.callCount, before + 1, 'approved call must reach the daemon');
+  } finally {
+    await p.kill();
+  }
+});
+
+test('elicitation channel + AHA_NOTIFY=on (no backend): hook fires before the prompt, approval still resolves', async () => {
+  const p = spawnProxy({
+    AHA_POLICY: askPolicyFile(),
+    AHA_NOTIFY: 'on',
+    AHA_NOTIFY_PLATFORM: 'freebsd',
+  });
+  try {
+    await p.waitForReady();
+    assert.match(p.getStderr(), /\[aha-mcp\] ready.*ask: off, notify: on/);
+    await p.initialize({ elicitation: { form: {} } });
+    p.setElicitHandler(() => ({ action: 'accept', content: { decision: 'approve' } }));
+
+    const before = mock.callCount;
+    const result = await p.rpc('tools/call', { name: 'fake_click_tool', arguments: { ref: 'e1' } });
+    assert.notEqual(result.isError, true);
+    assert.deepEqual(result.content, [{ type: 'text', text: 'clicked e1' }]);
+    assert.equal(mock.callCount, before + 1, 'approved call must reach the daemon');
+    assert.equal(p.getElicits().length, 1, 'exactly one elicitation was sent');
+    // Hook A fired (before the elicitation went out): the no-backend marker
+    // is on stderr, exactly once.
+    await waitStderr(p, /\[aha-mcp\] notify: no backend for platform freebsd/);
+    assert.equal((p.getStderr().match(/no backend for platform freebsd/g) || []).length, 1);
   } finally {
     await p.kill();
   }

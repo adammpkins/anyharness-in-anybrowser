@@ -16,6 +16,10 @@
 // channel. Only the capability error ("Client does not support form
 // elicitation.") falls through to channel 2, because there channel 1 was
 // never actually offered.
+//
+// An optional notifier (injected, see src/mcp/notify.mjs) fires an OS
+// notification when a human decision is requested — pending only, never on
+// resolution or expiry. It is observation-only and can't affect the flow.
 
 import http from 'node:http';
 
@@ -31,7 +35,7 @@ const REQUEST_TIMEOUT_CODE = -32001; // MCP ErrorCode.RequestTimeout (SDK consta
  *   outcome: 'approved' | 'denied' | 'expired' | 'no-channel'
  *   channel: 'elicitation' | 'http' | null
  */
-export function createApprover({ elicitor = null, httpPort = null, timeoutMs = 300_000, log = () => {} }) {
+export function createApprover({ elicitor = null, httpPort = null, timeoutMs = 300_000, log = () => {}, notifier = null }) {
   const pending = new Map(); // id -> { req, ts, settle }
   let nextId = 1;
   let httpUp = false;
@@ -70,6 +74,11 @@ export function createApprover({ elicitor = null, httpPort = null, timeoutMs = 3
 
     // Channel 1: MCP elicitation (protocol-native, preferred).
     if (typeof elicitor === 'function') {
+      // Ping the human: someone is about to be asked in their harness UI.
+      notifier?.notify(
+        'aha-mcp: approval pending',
+        `${full.tool}${full.preview ? ' — ' + full.preview : ''}\nrespond in your MCP harness`,
+      );
       try {
         const res = await elicitor(full);
         return mapElicitation(res, startedAt);
@@ -104,6 +113,11 @@ export function createApprover({ elicitor = null, httpPort = null, timeoutMs = 3
         `[aha-mcp] approval pending #${id}: ${full.tool} — ` +
           `POST http://127.0.0.1:${httpPort}/decide {"id":${id},"decision":"approve"} (or "deny"); ` +
           `list with GET http://127.0.0.1:${httpPort}/pending`,
+      );
+      // Same info as the stderr line above, as a toast for the walk-away case.
+      notifier?.notify(
+        'aha-mcp: approval pending',
+        `${full.tool}${full.preview ? ' — ' + full.preview : ''}\nopen http://127.0.0.1:${httpPort}/pending`,
       );
       const timer = setTimeout(() => {
         if (pending.delete(id)) entry.settle('expired');

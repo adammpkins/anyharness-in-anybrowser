@@ -41,6 +41,16 @@ production use of the extension bridge, and what the trust layer does not cover 
 - **Download watching is a ~2 s poll, not an event feed.** A download that finishes
   inside one scan interval is still caught (the stability check just waits for the
   next scan), but a file renamed or deleted within the window may slip past it.
+- **OS notifications need an interactive desktop session on Windows.** The balloon
+  is a PowerShell `NotifyIcon`, which needs a live desktop: headless, service, or
+  disconnected-RDP sessions get no toast (the stderr log line still appears).
+- **Linux notifications need `notify-send` on PATH.** Bare servers usually lack
+  it; the missing binary costs one stderr line and nothing else.
+- **Notifications are pending-only.** There is deliberately no "approved / denied /
+  expired" toast — the ping tells you someone is waiting, not what the answer was.
+- **Notification content is plain local text.** It carries the same sanitized
+  preview as the journal — nothing new leaves the machine, and the toast never
+  affects the decision.
 
 ## Field notes (production use of the extension bridge)
 
