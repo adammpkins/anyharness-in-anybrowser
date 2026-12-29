@@ -25,11 +25,20 @@ The daemon is the only process in the system that speaks to a browser. At startu
 | `GET /stderr?tail=N` | `N` defaults to `4000` | `200` text/plain — last N chars of the child's stderr (ring buffer capped at 20,000 chars) |
 | `GET /tools` | — | `200` JSON array — the MCP `tools/list` result; `500 {"error":…}` on failure |
 | `POST /call` | `{"name","arguments"}` | `200 {"ok":true,"content":[…],"isError":<bool>}` or `500 {"ok":false,"error":"…"}` |
+| `GET /page-state` | — | `200 { ok:true, url, origin, title }` — the active tab's location; `503` when the MCP server isn't alive; `502` with no open tab or an unparseable result |
+| `GET /downloads` | — | `200 { ok:true, dir, files:[…] }` while `AHA_DOWNLOAD_DIR` is set (newest mtime first, capped at 50); `503` with a hint when the feature is off |
+| `GET /tasks` | — | `200 { ok:true, file, tasks:[…] }` while `AHA_SCHEDULE_FILE` is set (per-task schedule string, enabled state, next fire, last run); `503` with a hint when the feature is off |
+| `GET /tasks/runs` | `?task=<id>&limit=<n>` | `200 { ok:true, task:<id\|null>, runs:[…] }` newest-first (limit default 20, max 100); `404` for an unknown task id; `503` with a hint when the feature is off |
 
 Behavioral details that matter:
 
 - **Serialization.** Tool calls share one page, so the daemon queues them: one at a
   time, in arrival order.
+- **Scheduled tasks join the same queue.** With `AHA_SCHEDULE_FILE` set, the daemon
+  also runs a small scheduler (pure math in `src/schedule.mjs`, driven by one ~10 s
+  tick interval) whose steps go through the same serialized queue as agent traffic —
+  a scheduled run and an agent call are just two more arrivals in the same line. The
+  observation routes (`/tasks`, `/tasks/runs`) never enqueue anything.
 - **Content-part mapping.** In `/call` responses, text parts come back as plain
   strings; image parts as `{ "type": "image", "data": "<base64>", "mimeType": "…" }`
   objects so a downstream MCP proxy can forward real pixels; anything else becomes
@@ -49,6 +58,11 @@ harness. It contains no browser logic:
   verbatim — names, descriptions, and schemas are exactly what the daemon reports
   (no renaming, no prefixing).
 - Forward tool calls: MCP `tools/call` → `POST /call`.
+- Append its own read-only observation tools after the daemon's:
+  `aha_list_downloads`, `aha_list_tasks` and `aha_task_runs`, backed by
+  `GET /downloads`, `GET /tasks` and `GET /tasks/runs`; they pass through the
+  same policy gate and journal as forwarded calls (args as given) but never
+  touch `POST /call`.
 - Configure the daemon location via `AHA_DAEMON_URL` (default
   `http://127.0.0.1:7788`).
 - Pass content parts through: the daemon's plain-string text parts become MCP

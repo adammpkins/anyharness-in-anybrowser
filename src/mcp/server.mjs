@@ -3,9 +3,12 @@
 //
 // Any MCP-capable harness (Claude Code, OpenCode, Cursor, custom agents) can
 // point at this server instead of @playwright/mcp directly. It exposes the
-// SAME tools the daemon advertises (GET /tools) — plus one proxy-side tool,
-// aha_list_downloads (the daemon's watched download directory, served by
-// GET /downloads instead of POST /call) — and forwards calls (POST /call),
+// SAME tools the daemon advertises (GET /tools) — plus three proxy-side
+// read-only observation tools: aha_list_downloads (the daemon's watched
+// download directory, served by GET /downloads instead of POST /call),
+// aha_list_tasks and aha_task_runs (the daemon's scheduled-task state and
+// run log, served by GET /tasks and GET /tasks/runs) — and forwards calls
+// (POST /call),
 // passing text and image content parts through intact, so the daemon's
 // persistent browser tab is shared across every agent session.
 //
@@ -37,6 +40,10 @@
 //                        (404 on a daemon that predates the route: no grant info)
 //   GET  /downloads   -> { ok:true, dir, files[] } | { ok:false, error }
 //                        (503 on a daemon started without AHA_DOWNLOAD_DIR)
+//   GET  /tasks       -> { ok:true, file, tasks[] } | { ok:false, error }
+//                        (503 on a daemon started without AHA_SCHEDULE_FILE)
+//   GET  /tasks/runs  -> { ok:true, task, runs[] } | { ok:false, error }
+//                        (503 as above; 404 for an unknown ?task= id)
 //   POST /call        -> { ok:true, content[], isError } | { ok:false, error }
 //   content[] items: text parts are PLAIN STRINGS; image parts are objects
 //   { type:"image", data:<base64>, mimeType }. This server wraps the plain
@@ -222,6 +229,31 @@ const DOWNLOADS_TOOL = {
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
 };
 
+// Proxy-side tools: the daemon's scheduled tasks (opt-in AHA_SCHEDULE_FILE).
+// Read-only observation of scheduler state and the run log — never creates,
+// changes or triggers a task — so they ride the SAME trust gate as the daemon
+// tools (checkCall + journaling; both are on the readonly allow list) and are
+// served by GET /tasks and GET /tasks/runs instead of POST /call.
+const TASKS_TOOL = {
+  name: 'aha_list_tasks',
+  description:
+    "List the daemon's scheduled tasks (aha-daemon AHA_SCHEDULE_FILE): schedule, enabled state, next fire time and last run outcome. Read-only observation — it never creates, changes or triggers tasks.",
+  inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+};
+const TASK_RUNS_TOOL = {
+  name: 'aha_task_runs',
+  description:
+    "Show recent runs of the daemon's scheduled tasks (aha-daemon AHA_SCHEDULE_FILE): per-step outcomes, status and duration. Read-only observation of the daemon's run log.",
+  inputSchema: {
+    type: 'object',
+    properties: {
+      task: { type: 'string', description: 'task id; omit for all tasks' },
+      limit: { type: 'integer', minimum: 1, maximum: 100, description: 'max runs to return (default 20)' },
+    },
+    additionalProperties: false,
+  },
+};
+
 // Human-readable relative age: "42 s ago", "1 m ago", "3 h ago", "2 d ago".
 function ago(ms) {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -253,6 +285,53 @@ function formatDownloads(body) {
     return line;
   });
   return `${files.length} new file${files.length === 1 ? '' : 's'} in ${dir} since daemon start:\n` + lines.join('\n');
+}
+
+// Render a GET /tasks body as the tool's text content:
+//   2 scheduled tasks on the daemon:
+//   morning-check — daily 06:30 (mon-fri) — next 2026-12-30T06:30:00.000Z — last ok (2 h ago)
+// or, with none: "no scheduled tasks on the daemon".
+// "next —" when the task is done/has no next fire; "last —" when it never ran;
+// a "(disabled)" suffix when enabled is false.
+function formatTasks(body) {
+  const now = Date.now();
+  const tasks = Array.isArray(body.tasks) ? body.tasks : [];
+  if (tasks.length === 0) return 'no scheduled tasks on the daemon';
+  const lines = tasks.map((t) => {
+    const id = t && typeof t.id === 'string' ? t.id : '?';
+    const schedule = t && typeof t.schedule === 'string' ? t.schedule : '?';
+    const next = t && typeof t.nextFire === 'string' ? t.nextFire : '—';
+    let last = '—';
+    if (t && t.lastRun && typeof t.lastRun.status === 'string') {
+      const tsMs = Date.parse(t.lastRun.ts);
+      last = Number.isFinite(tsMs) ? `${t.lastRun.status} (${ago(now - tsMs)})` : t.lastRun.status;
+    }
+    let line = `${id} — ${schedule} — next ${next} — last ${last}`;
+    if (t && t.enabled === false) line += ' (disabled)';
+    return line;
+  });
+  return `${tasks.length} scheduled task${tasks.length === 1 ? '' : 's'} on the daemon:\n` + lines.join('\n');
+}
+
+// Render a GET /tasks/runs body as the tool's text content, one line per run
+// (newest first, as the daemon returns them):
+//   morning-check 2026-12-29T06:30:04.000Z ok (3.2s) steps: browser_navigate ok, browser_snapshot ok
+// or, with none: "no recorded runs".
+function formatTaskRuns(body) {
+  const runs = Array.isArray(body.runs) ? body.runs : [];
+  if (runs.length === 0) return 'no recorded runs';
+  const lines = runs.map((r) => {
+    const id = r && typeof r.taskId === 'string' ? r.taskId : '?';
+    const ts = r && typeof r.ts === 'string' ? r.ts : '?';
+    const status = r && typeof r.status === 'string' ? r.status : '?';
+    const dur = r && typeof r.durationMs === 'number' ? ` (${(r.durationMs / 1000).toFixed(1)}s)` : '';
+    const steps = Array.isArray(r.steps) ? r.steps : [];
+    const stepDesc = steps.length
+      ? steps.map((s) => `${s && typeof s.tool === 'string' ? s.tool : '?'} ${s && s.ok ? 'ok' : 'fail'}`).join(', ')
+      : '(no steps)';
+    return `${id} ${ts} ${status}${dur} steps: ${stepDesc}`;
+  });
+  return lines.join('\n');
 }
 
 // aha_list_downloads call path: same journal shape as a forwarded call
@@ -318,10 +397,138 @@ async function runDownloadsCall(tool, args, approval) {
   return { content: [{ type: 'text', text: formatDownloads(body) }], isError: false };
 }
 
+// aha_list_tasks / aha_task_runs call paths: same journal shape as a forwarded
+// call (args as given); a 503 means the daemon was started without
+// AHA_SCHEDULE_FILE, which the client can act on directly.
+async function runTasksCall(tool, args, approval) {
+  const startedAt = Date.now();
+  let r;
+  try {
+    r = await fetch(`${BASE}/tasks`);
+  } catch (e) {
+    journal.record({
+      ts: new Date().toISOString(),
+      tool,
+      ok: false,
+      error: e.message,
+      ms: Date.now() - startedAt,
+      args: sanitizeArgs(args ?? {}),
+      ...(approval ? { approval } : {}),
+    });
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `aha-mcp: cannot reach aha-daemon at ${BASE} (${e.message}). Start the daemon first (aha-daemon), or set AHA_DAEMON_URL to a running daemon.`,
+        },
+      ],
+      isError: true,
+    };
+  }
+  let body;
+  try {
+    body = await r.json();
+  } catch {
+    body = { ok: false, error: `http ${r.status}: non-JSON response` };
+  }
+  journal.record({
+    ts: new Date().toISOString(),
+    tool,
+    ok: body.ok === true,
+    isError: false,
+    ms: Date.now() - startedAt,
+    args: sanitizeArgs(args ?? {}),
+    ...(approval ? { approval } : {}),
+  });
+  if (body.ok !== true) {
+    if (r.status === 503) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: 'aha-mcp: scheduled tasks are not enabled on the daemon (set AHA_SCHEDULE_FILE and restart it)',
+          },
+        ],
+        isError: true,
+      };
+    }
+    return {
+      content: [{ type: 'text', text: `aha-daemon error: ${body.error ?? JSON.stringify(body)}` }],
+      isError: true,
+    };
+  }
+  return { content: [{ type: 'text', text: formatTasks(body) }], isError: false };
+}
+
+async function runTaskRunsCall(tool, args, approval) {
+  const params = new URLSearchParams();
+  if (args && typeof args.task === 'string' && args.task !== '') params.set('task', args.task);
+  if (args && typeof args.limit === 'number' && Number.isFinite(args.limit)) params.set('limit', String(args.limit));
+  const qs = params.toString();
+  const startedAt = Date.now();
+  let r;
+  try {
+    r = await fetch(`${BASE}/tasks/runs${qs ? `?${qs}` : ''}`);
+  } catch (e) {
+    journal.record({
+      ts: new Date().toISOString(),
+      tool,
+      ok: false,
+      error: e.message,
+      ms: Date.now() - startedAt,
+      args: sanitizeArgs(args ?? {}),
+      ...(approval ? { approval } : {}),
+    });
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `aha-mcp: cannot reach aha-daemon at ${BASE} (${e.message}). Start the daemon first (aha-daemon), or set AHA_DAEMON_URL to a running daemon.`,
+        },
+      ],
+      isError: true,
+    };
+  }
+  let body;
+  try {
+    body = await r.json();
+  } catch {
+    body = { ok: false, error: `http ${r.status}: non-JSON response` };
+  }
+  journal.record({
+    ts: new Date().toISOString(),
+    tool,
+    ok: body.ok === true,
+    isError: false,
+    ms: Date.now() - startedAt,
+    args: sanitizeArgs(args ?? {}),
+    ...(approval ? { approval } : {}),
+  });
+  if (body.ok !== true) {
+    if (r.status === 503) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: 'aha-mcp: scheduled tasks are not enabled on the daemon (set AHA_SCHEDULE_FILE and restart it)',
+          },
+        ],
+        isError: true,
+      };
+    }
+    return {
+      content: [{ type: 'text', text: `aha-daemon error: ${body.error ?? JSON.stringify(body)}` }],
+      isError: true,
+    };
+  }
+  return { content: [{ type: 'text', text: formatTaskRuns(body) }], isError: false };
+}
+
 // Pass the daemon's tools through verbatim (name, description, inputSchema),
 // re-fetching once the cached list is older than AHA_TOOLS_TTL. A failed
 // refresh keeps the stale list — a transient blip must not break tools/list.
-// The proxy's own aha_list_downloads is appended after the daemon's list.
+// The proxy's own observation tools (aha_list_downloads, aha_list_tasks,
+// aha_task_runs) are appended after the daemon's list.
 server.setRequestHandler(ListToolsRequestSchema, async () => {
   if (shouldRefetchTools(toolsFetchedAt, TOOLS_TTL_MS, Date.now())) {
     try {
@@ -341,7 +548,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       console.error(`[aha-mcp] tools refresh failed (${e.message}); keeping the stale list`);
     }
   }
-  return { tools: [...daemonTools, DOWNLOADS_TOOL] };
+  return { tools: [...daemonTools, DOWNLOADS_TOOL, TASKS_TOOL, TASK_RUNS_TOOL] };
 });
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
@@ -416,6 +623,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   if (name === 'aha_list_downloads') {
     return runDownloadsCall(name, args, approval);
   }
+  // aha_list_tasks / aha_task_runs passed the same trust gate as any other
+  // tool (deny / ask / grants all applied above); serve them from
+  // GET /tasks[/runs] instead of POST /call — they observe the daemon's
+  // scheduler state, not the browser.
+  if (name === 'aha_list_tasks') {
+    return runTasksCall(name, args, approval);
+  }
+  if (name === 'aha_task_runs') {
+    return runTaskRunsCall(name, args, approval);
+  }
 
   const startedAt = Date.now();
   let r;
@@ -485,5 +702,5 @@ await server.connect(transport);
 // banner describes a final state; on loopback this resolves in milliseconds.
 await approver.httpReady;
 console.error(
-  `[aha-mcp] ready, proxying ${daemonTools.length} daemon tools (+ aha_list_downloads) from ${BASE} (policy: ${policyLabel}, journal: ${journalPath || 'off'}, ask: ${askLabel}, notify: ${notifyOn ? 'on' : 'off'})`,
+  `[aha-mcp] ready, proxying ${daemonTools.length} daemon tools (+ aha_list_downloads, aha_list_tasks, aha_task_runs) from ${BASE} (policy: ${policyLabel}, journal: ${journalPath || 'off'}, ask: ${askLabel}, notify: ${notifyOn ? 'on' : 'off'})`,
 );

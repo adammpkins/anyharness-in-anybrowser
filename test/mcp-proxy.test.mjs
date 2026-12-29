@@ -109,15 +109,30 @@ test('initialize handshake reports the aha-mcp server identity', async () => {
   notify('notifications/initialized');
 });
 
-test('tools/list round-trips the daemon tools verbatim, plus the proxy-side downloads tool', async () => {
+test('tools/list round-trips the daemon tools verbatim, plus the proxy-side observation tools', async () => {
   const result = await rpc('tools/list', {});
-  // The daemon's tools come first, verbatim; aha-mcp appends exactly one
-  // proxy-side tool after them (aha_list_downloads — see test/downloads-proxy.test.mjs).
-  assert.equal(result.tools.length, TOOLS.length + 1, 'daemon tools + exactly one proxy-side tool');
+  // The daemon's tools come first, verbatim; aha-mcp appends exactly three
+  // proxy-side tools after them (aha_list_downloads — see
+  // test/downloads-proxy.test.mjs — and aha_list_tasks / aha_task_runs — see
+  // test/tasks-proxy.test.mjs).
+  assert.equal(result.tools.length, TOOLS.length + 3, 'daemon tools + exactly three proxy-side tools');
   assert.deepEqual(result.tools.slice(0, TOOLS.length), TOOLS);
   const extra = result.tools[TOOLS.length];
   assert.equal(extra.name, 'aha_list_downloads');
   assert.deepEqual(extra.inputSchema, { type: 'object', properties: {}, additionalProperties: false });
+  const tasksTool = result.tools[TOOLS.length + 1];
+  assert.equal(tasksTool.name, 'aha_list_tasks');
+  assert.deepEqual(tasksTool.inputSchema, { type: 'object', properties: {}, additionalProperties: false });
+  const runsTool = result.tools[TOOLS.length + 2];
+  assert.equal(runsTool.name, 'aha_task_runs');
+  assert.deepEqual(runsTool.inputSchema, {
+    type: 'object',
+    properties: {
+      task: { type: 'string', description: 'task id; omit for all tasks' },
+      limit: { type: 'integer', minimum: 1, maximum: 100, description: 'max runs to return (default 20)' },
+    },
+    additionalProperties: false,
+  });
   assert.ok(result.tools.some((t) => t.name === 'fake_echo_tool'));
   assert.ok(result.tools.some((t) => t.name === 'fake_image_tool'));
 });
@@ -166,7 +181,7 @@ test('child stdout carries only JSON-RPC frames (ready banner goes to stderr)', 
   for (const line of rawStdoutLines) {
     assert.doesNotThrow(() => JSON.parse(line), `non-JSON line on stdout: ${line.slice(0, 80)}`);
   }
-  assert.match(stderrBuf, /\[aha-mcp\] ready, proxying \d+ daemon tools \(\+ aha_list_downloads\) from /);
+  assert.match(stderrBuf, /\[aha-mcp\] ready, proxying \d+ daemon tools \(\+ aha_list_downloads, aha_list_tasks, aha_task_runs\) from /);
 });
 
 test('unreachable daemon at startup: exit 1, clean stdout, stderr guidance', async () => {

@@ -25,6 +25,11 @@
 //   AHA_HEADLESS — "1" adds --headless (local mode only)
 //   AHA_DOWNLOAD_DIR — optional directory to watch for finished downloads
 //                (off unless set; see GET /downloads below)
+//   AHA_SCHEDULE_FILE — optional owner-authored JSON schedule file driving
+//                recurring/one-shot browser tasks (off unless set; see
+//                GET /tasks below). Owner-trusted config: scheduled steps run
+//                directly on the browser lane, outside the agent policy layer
+//                — keep the file private like credential-adjacent config.
 //
 // API (http://<AHA_HOST>:<AHA_PORT>):
 //   GET  /health                  -> { ok, pid }
@@ -33,6 +38,12 @@
 //   GET  /page-state              -> { ok, url, origin, title } | { ok:false, error }
 //   GET  /downloads               -> { ok, dir, files[] } | { ok:false, error }
 //                                    (503 when AHA_DOWNLOAD_DIR is unset)
+//   GET  /tasks                   -> { ok, file, tasks[] } | { ok:false, error }
+//                                    (503 when AHA_SCHEDULE_FILE is unset)
+//   GET  /tasks/runs?task=<id>&limit=<n>
+//                                    -> { ok, task, runs[] } | { ok:false, error }
+//                                    (503 when AHA_SCHEDULE_FILE is unset;
+//                                     404 for an unknown task id)
 //   POST /call {"name","arguments"} -> { ok, content[], isError } | { ok:false, error }
 //
 // content[] items: text parts are plain strings; image parts are passed
@@ -42,11 +53,12 @@
 // Tool calls are serialized (one at a time) because they share one page.
 
 import { spawn } from 'node:child_process';
-import { readdirSync, statSync } from 'node:fs';
+import { appendFileSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { parseEvaluateResult } from './evaluate-result.mjs';
 import { createScanState, scanDownloads } from './downloads.mjs';
+import { createSchedulerCore, parseScheduleFile } from './schedule.mjs';
 
 const HOST = process.env.AHA_HOST || '127.0.0.1';
 const PORT = Number(process.env.AHA_PORT || 7788);
@@ -219,6 +231,141 @@ if (downloadDirRaw !== '') {
   }
 }
 
+// --- optional scheduled tasks (AHA_SCHEDULE_FILE) -----------------------------
+// Off unless AHA_SCHEDULE_FILE is set. The schedule file is OWNER-TRUSTED
+// configuration (same tier as this process's launch environment): its steps
+// execute DIRECTLY on the browser lane through the same serialized queue as
+// POST /call — the policy/ask/grants layer gates agent traffic only. Keep the
+// file private like any credential-adjacent config.
+//
+// Bad input (missing file, bad JSON, validation failure) warns and stays
+// disabled — never crash, never create. One ~10 s tick drives both hot reload
+// (mtime change → re-read + re-validate; a bad edit keeps the old schedule and
+// warns once per distinct bad mtime) and the core's due-task check.
+let scheduleFile = null;
+let scheduleRunsFile = null;
+let scheduleCore = null;
+let scheduleTimer = null;
+let scheduleMtime = null;
+let lastBadMtime = null;
+
+function appendRunLog(record) {
+  try {
+    appendFileSync(scheduleRunsFile, JSON.stringify(record) + '\n');
+    // Cap: beyond 500 lines, rewrite keeping the last 200. Rare and cheap.
+    const lines = readFileSync(scheduleRunsFile, 'utf8')
+      .split('\n')
+      .filter((l) => l.trim() !== '');
+    if (lines.length > 500) {
+      writeFileSync(scheduleRunsFile, lines.slice(-200).join('\n') + '\n');
+    }
+  } catch (e) {
+    console.error(`[daemon] run log write failed (${e.message})`);
+  }
+}
+
+// Run one task's steps sequentially through the shared queue, stopping at the
+// first failing step. The whole run races against timeoutSec: on timeout we
+// record status 'timeout' and MOVE ON — the abandoned steps cannot be
+// cancelled and keep running in the shared queue until they return internally
+// (a hung step blocks subsequent queue traffic; documented limitation).
+async function runTaskSteps(task, trigger) {
+  const startedAt = Date.now();
+  const stepsOut = [];
+  const runSteps = async () => {
+    for (const step of task.steps) {
+      let result;
+      try {
+        result = await enqueue(() => call('tools/call', { name: step.tool, arguments: step.args }));
+      } catch (e) {
+        stepsOut.push({ tool: step.tool, ok: false, error: e.message });
+        return;
+      }
+      const content = result?.content ?? [];
+      const firstText = content.find((c) => c.type === 'text')?.text;
+      const hasImage = content.some((c) => c.type === 'image');
+      stepsOut.push({
+        tool: step.tool,
+        ok: !result?.isError,
+        text: firstText !== undefined ? String(firstText).slice(0, 300) : hasImage ? '[image]' : '',
+      });
+      if (result?.isError) return;
+    }
+  };
+  const timedOut = await Promise.race([
+    runSteps().then(() => false),
+    new Promise((resolve) => {
+      const t = setTimeout(() => resolve(true), task.timeoutSec * 1000);
+      t.unref(); // must not keep the process alive
+    }),
+  ]);
+  let status = 'ok';
+  if (timedOut) status = 'timeout';
+  else if (stepsOut.some((s) => !s.ok)) status = 'error';
+  const durationMs = Date.now() - startedAt;
+  appendRunLog({
+    ts: new Date().toISOString(),
+    taskId: task.id,
+    trigger,
+    status,
+    durationMs,
+    steps: stepsOut,
+  });
+  return { status, durationMs };
+}
+
+const scheduleFileRaw = process.env.AHA_SCHEDULE_FILE ?? '';
+if (scheduleFileRaw !== '') {
+  let initialTasks = null;
+  try {
+    const text = readFileSync(scheduleFileRaw, 'utf8');
+    initialTasks = parseScheduleFile(text).tasks;
+    scheduleMtime = statSync(scheduleFileRaw).mtimeMs;
+  } catch (e) {
+    // Missing file, bad JSON or validation failure: warn and stay disabled.
+    // Do NOT create the file, do NOT crash — the rest of the daemon is fine.
+    console.error(
+      `[daemon] AHA_SCHEDULE_FILE ${JSON.stringify(scheduleFileRaw)} is not usable (${e.message}); scheduled tasks disabled`,
+    );
+  }
+  if (initialTasks !== null) {
+    scheduleFile = scheduleFileRaw;
+    scheduleRunsFile = scheduleFile + '.runs.jsonl';
+    scheduleCore = createSchedulerCore({
+      tasks: initialTasks,
+      exec: (task, trigger) => runTaskSteps(task, trigger),
+      now: () => Date.now(),
+      log: (msg) => console.log(`[daemon] ${msg}`),
+    });
+    scheduleTimer = setInterval(() => {
+      // Hot reload: mtime change → re-read + re-validate. A bad edit keeps
+      // the old schedule and warns once per distinct bad mtime.
+      try {
+        const st = statSync(scheduleFile);
+        if (st.mtimeMs !== scheduleMtime) {
+          scheduleMtime = st.mtimeMs;
+          try {
+            const fresh = parseScheduleFile(readFileSync(scheduleFile, 'utf8')).tasks;
+            scheduleCore.reload(fresh);
+            lastBadMtime = null;
+            console.log(`[daemon] schedule reloaded (${fresh.length} tasks)`);
+          } catch (e) {
+            if (lastBadMtime !== scheduleMtime) {
+              lastBadMtime = scheduleMtime;
+              console.error(`[daemon] schedule reload failed (${e.message}); keeping the previous schedule`);
+            }
+          }
+        }
+      } catch {
+        // File vanished mid-run; keep the old schedule, stay quiet.
+      }
+      void scheduleCore.tick();
+    }, 10_000);
+    scheduleTimer.unref(); // must not keep the process alive
+    console.log(`[daemon] scheduled tasks enabled (${initialTasks.length} tasks from ${scheduleFile})`);
+  }
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
 
@@ -318,6 +465,69 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // Pure observation of the scheduler — no enqueue, never touches the page.
+  if (req.method === 'GET' && url.pathname === '/tasks') {
+    if (scheduleCore === null) {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: 'scheduled tasks are not enabled (set AHA_SCHEDULE_FILE on the daemon)',
+        }),
+      );
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, file: scheduleFile, tasks: scheduleCore.state() }));
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/tasks/runs') {
+    if (scheduleCore === null) {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: 'scheduled tasks are not enabled (set AHA_SCHEDULE_FILE on the daemon)',
+        }),
+      );
+      return;
+    }
+    const taskFilter = url.searchParams.get('task');
+    let limit = 20;
+    const rawLimit = url.searchParams.get('limit');
+    if (rawLimit !== null) {
+      const n = Number(rawLimit);
+      if (Number.isFinite(n)) limit = Math.max(1, Math.min(Math.floor(n), 100));
+    }
+    let runs = [];
+    try {
+      for (const line of readFileSync(scheduleRunsFile, 'utf8').split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          runs.push(JSON.parse(line));
+        } catch {
+          // corrupt line; skip it
+        }
+      }
+    } catch {
+      runs = []; // no run log yet
+    }
+    if (taskFilter !== null) {
+      const known = scheduleCore.state().some((t) => t.id === taskFilter);
+      if (!known) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'unknown task id' }));
+        return;
+      }
+      runs = runs.filter((r) => r.taskId === taskFilter);
+    }
+    runs.sort((a, b) => String(b.ts).localeCompare(String(a.ts))); // newest first
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, task: taskFilter, runs: runs.slice(0, limit) }));
+    return;
+  }
+
   if (req.method === 'POST' && url.pathname === '/call') {
     let body = '';
     req.on('data', (c) => (body += c));
@@ -360,6 +570,7 @@ server.listen(PORT, HOST, () => {
 function shutdown(sig) {
   console.error(`[daemon] ${sig} received, stopping`);
   if (downloadsTimer) clearInterval(downloadsTimer);
+  if (scheduleTimer) clearInterval(scheduleTimer);
   try { child.kill(); } catch { /* already gone */ }
   process.exit(0);
 }

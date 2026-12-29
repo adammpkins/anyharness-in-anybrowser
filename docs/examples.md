@@ -1,7 +1,8 @@
 # Examples
 
-Six worked examples: two client configs, one scripted ops flow, one CI setup, one
-guardrail/journaling setup, and one download-watching setup.
+Seven worked examples: two client configs, one scripted ops flow, one CI setup,
+one guardrail/journaling setup, one download-watching setup, and one scheduled
+morning check.
 
 ## 1. Claude Code
 
@@ -405,3 +406,78 @@ Notes:
 - Without `AHA_DOWNLOAD_DIR` the call fails closed with a hint: `aha-mcp:
   download watching is not enabled on the daemon (set AHA_DOWNLOAD_DIR and
   restart it)`.
+
+## 7. Running a morning check
+
+Scenario: every weekday at 6:30 AM the daemon opens your dashboard, takes a
+snapshot, and logs the run — no agent session required. You watch what it did
+from any harness, or straight from curl.
+
+`C:/path/to/schedule.json`:
+
+```json
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "morning-check",
+      "daily": "06:30",
+      "days": ["mon", "tue", "wed", "thu", "fri"],
+      "steps": [
+        { "tool": "browser_navigate", "args": { "url": "https://app.example.com/dashboard" } },
+        { "tool": "browser_snapshot" }
+      ],
+      "timeoutSec": 120
+    }
+  ]
+}
+```
+
+Start the daemon with the file (PowerShell):
+
+```powershell
+$env:AHA_SCHEDULE_FILE = "C:/path/to/schedule.json"
+aha-daemon
+```
+
+bash equivalent:
+
+```sh
+export AHA_SCHEDULE_FILE="C:/path/to/schedule.json"
+aha-daemon
+```
+
+Notes:
+
+- The restart matters: the scheduler starts at daemon boot. Slots that passed
+  while the daemon was down get ONE immediate catch-up run each (overdue
+  `every`/`daily` tasks only — a past `at` one-shot is skipped, never fired
+  late).
+- Scheduling granularity is ~10 s: the daemon checks the clock every ten
+  seconds, which is plenty for anything this is meant for.
+- Edit the file while it runs and a valid change lands within ~10 s (hot
+  reload); a bad edit warns once and keeps the old schedule.
+- Watch a run land, straight from the daemon:
+
+  ```sh
+  curl -s "http://127.0.0.1:7788/tasks/runs?task=morning-check"
+  ```
+
+  or from any harness, via the read-only proxy tools:
+
+  ```
+  > aha_list_tasks
+  1 scheduled task on the daemon:
+  morning-check — daily 06:30 (mon-fri) — next 2026-12-30T06:30:00.000Z — last ok (2 h ago)
+
+  > aha_task_runs
+  morning-check 2026-12-29T06:30:04.000Z ok (3.2s) steps: browser_navigate ok, browser_snapshot ok
+  ```
+
+- The run log also lives on disk next to the schedule file
+  (`C:/path/to/schedule.runs.jsonl`) — one JSON line per run, capped at the
+  last 200 beyond 500 lines.
+- The trust model in one sentence: the schedule file is owner-trusted
+  configuration that executes directly on the browser lane — keep it private;
+  agents can look at the schedule and its history, but they can't touch
+  either.

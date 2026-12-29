@@ -9,6 +9,12 @@
 //                                    (404 when supportsPageState is false)
 //   GET  /downloads               -> { ok:true, dir:'mock', files } | { ok:false, error }
 //                                    (503 when downloadsEnabled is false)
+//   GET  /tasks                   -> { ok:true, file:'mock', tasks } | { ok:false, error }
+//                                    (503 when tasksEnabled is false)
+//   GET  /tasks/runs?task=<id>&limit=<n>
+//                                    -> { ok:true, task, runs } | { ok:false, error }
+//                                    (503 when tasksEnabled is false; 404 for
+//                                     an unknown task id)
 //   POST /call {"name","arguments"} -> { ok, content[], isError } | { ok:false, error }
 // content[] items: text parts are plain strings; image parts are objects
 // { type:"image", data:<base64>, mimeType }.
@@ -143,6 +149,54 @@ export function createMockDaemon() {
       return;
     }
 
+    if (req.method === 'GET' && url.pathname === '/tasks') {
+      if (!server.tasksEnabled) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: 'scheduled tasks are not enabled (set AHA_SCHEDULE_FILE on the daemon)',
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, file: 'mock', tasks: server.tasks }));
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/tasks/runs') {
+      if (!server.tasksEnabled) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: 'scheduled tasks are not enabled (set AHA_SCHEDULE_FILE on the daemon)',
+          }),
+        );
+        return;
+      }
+      const taskFilter = url.searchParams.get('task');
+      let limit = 20;
+      const rawLimit = url.searchParams.get('limit');
+      if (rawLimit !== null) {
+        const n = Number(rawLimit);
+        if (Number.isFinite(n)) limit = Math.max(1, Math.min(Math.floor(n), 100));
+      }
+      const knownIds = new Set((server.tasks ?? []).map((t) => t.id));
+      if (taskFilter !== null && !knownIds.has(taskFilter)) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'unknown task id' }));
+        return;
+      }
+      let runs = server.taskRuns ?? [];
+      if (taskFilter !== null) runs = runs.filter((r) => r.taskId === taskFilter);
+      runs = [...runs].sort((a, b) => String(b.ts).localeCompare(String(a.ts))); // newest first
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, task: taskFilter, runs: runs.slice(0, limit) }));
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/call') {
       server.callCount += 1; // every POST /call counts, even malformed ones
       let body = '';
@@ -184,6 +238,20 @@ export function createMockDaemon() {
   //                      watching; extra fields like firstSeenMs pass through).
   server.downloadsEnabled = false;
   server.downloads = [];
+  // Test knobs for GET /tasks + GET /tasks/runs (set from tests on the
+  // returned server):
+  //   tasksEnabled — set true to enable the routes (default false: 503 like
+  //                  a daemon started without AHA_SCHEDULE_FILE).
+  //   tasks        — array of task summaries { id, schedule, enabled,
+  //                  nextFire, lastRun } (the mock does no real scheduling;
+  //                  these ids also define which ?task= ids are "known").
+  //   taskRuns     — array of run records { ts, taskId, trigger, status,
+  //                  durationMs, steps[] }; the routes honor ?task= (404 for
+  //                  an id absent from `tasks`) and ?limit= (default 20, max
+  //                  100) exactly like the real daemon.
+  server.tasksEnabled = false;
+  server.tasks = [];
+  server.taskRuns = [];
   return server;
 }
 

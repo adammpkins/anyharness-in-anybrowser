@@ -105,6 +105,83 @@ directory. It's opt-in — the daemon watches nothing unless you tell it to:
   daemon without the feature it comes back as an `isError` telling you to set
   `AHA_DOWNLOAD_DIR` and restart it.
 
+## Scheduled tasks
+
+The daemon can run browser actions on a clock with no agent in the loop — open
+a dashboard at 6 AM, snapshot something every hour, fire a one-shot at a fixed
+moment. It's opt-in; the daemon schedules nothing unless you tell it to:
+
+- **Owner-authored, owner-trusted.** Set `AHA_SCHEDULE_FILE` on the daemon to a
+  JSON file of tasks, then start it. The file is *configuration*, not input:
+  whatever it contains executes directly on the shared browser lane — the same
+  trust tier as the daemon's launch environment itself. Keep it private like
+  credential-adjacent config: anyone who can edit it can drive your logged-in
+  browser on a timer. Agents get the opposite side of the split — they can
+  *observe* the schedule (`aha_list_tasks`, `aha_task_runs`) but cannot create,
+  change, or trigger anything. That's a deliberate v1 boundary, not an
+  oversight.
+- **File format.** `{ "version": 1, "tasks": [ … ] }`. Each task carries an
+  `id` (unique, ≤ 64 chars), a `steps` array (1–10 entries, each exactly
+  `{ "tool", "args"? }`), and exactly ONE schedule form:
+  - `"at": "2026-12-29T06:00:00"` — a one-shot at a full local date-time. The
+    no-offset ISO form parses as machine-local time; a bare date like
+    `2026-12-29` would silently mean UTC midnight, so it's rejected.
+  - `"every": 3600` — repeat every N seconds (positive integer, minimum 10 —
+    sub-10 s loops would hammer the shared page queue).
+  - `"daily": "06:30"` — a daily wall-clock slot, optionally filtered with
+    `"days": ["mon", "tue", …]` (lowercase, mon→sun).
+
+  All times are machine-local wall-clock — there's no timezone field and no
+  cron syntax; move the daemon between time zones and the schedule moves with
+  it. Optional per-task keys: `enabled` (default `true`) and `timeoutSec`
+  (positive integer, default 120, max 3600). Unknown keys, conflicting
+  schedules, and malformed values are all rejected at parse time with a
+  message naming the problem.
+- **Multi-step semantics.** Steps run sequentially through the daemon's
+  serialized call queue — the same queue agent traffic uses — and a run stops
+  at the first failing step. A whole-run timeout abandons the *wait*, not the
+  call: a hung step keeps occupying the shared page until it returns on its
+  own.
+- **Catch-up rules.** If the daemon was down when a recurring slot passed,
+  each overdue `every`/`daily` task gets ONE immediate catch-up run at startup,
+  then resumes its normal cadence. Past `at` one-shots are skipped entirely —
+  they were tied to a specific moment, and firing late would be worse than
+  never.
+- **Hot reload.** The file's mtime is checked every tick (scheduling
+  granularity is ~10 s — fine for everything realistic). A valid edit lands
+  without a restart (`[daemon] schedule reloaded (N tasks)`); a botched edit
+  warns once and keeps the old schedule running.
+- **Run log.** Every run appends one JSON line to `<schedule file> +
+  '.runs.jsonl'` next to the schedule file (e.g. `C:/schedules/aha.json` →
+  `C:/schedules/aha.runs.jsonl`): `{ ts, taskId, trigger, status, durationMs,
+  steps }` with per-step outcomes. Beyond 500 lines the log is rewritten
+  keeping the last 200.
+- **The endpoints.** `GET /tasks` answers `200 { ok:true, file, tasks:[…] }`
+  while enabled (schedule string, enabled state, next fire, last run per
+  task) and `503 { ok:false, error:"scheduled tasks are not enabled (set
+  AHA_SCHEDULE_FILE on the daemon)" }` when the daemon was started without
+  the env var. `GET /tasks/runs?task=<id>&limit=<n>` serves the run log
+  newest-first (unknown task id → 404; limit default 20, max 100). Both are
+  pure observation — they never enqueue anything.
+- **The proxy tools.** `aha-mcp` exposes them as `aha_list_tasks`
+  (argument-less) and `aha_task_runs` (`task`, `limit`) — both read-only, both
+  on the readonly allow list, journaled with their args as given:
+
+  ```
+  2 scheduled tasks on the daemon:
+  morning-check — daily 06:30 (mon-fri) — next 2026-12-30T06:30:00.000Z — last ok (2 h ago)
+  hourly-snap — every 3600s — next 2026-12-30T07:15:00.000Z — last —
+  ```
+
+  and, for runs:
+
+  ```
+  morning-check 2026-12-29T06:30:04.000Z ok (3.2s) steps: browser_navigate ok, browser_snapshot ok
+  ```
+
+  Against a daemon without the feature both come back as an `isError` telling
+  you to set `AHA_SCHEDULE_FILE` and restart it.
+
 ## Ops-file scripting with retry + result-matching
 
 `aha-run` turns a JSON file into a scripted flow against the daemon. Schema:
@@ -146,11 +223,13 @@ The policy comes from `AHA_POLICY`: `full` (default, allow everything), `readonl
   deny list → `urlHosts.block` → `blockedPatterns` → ask list → allow list →
   default → `urlHosts.allow` restriction. Deny always wins, and hard blocks fire
   before ask, so a human is never prompted about something the policy forbids.
-- **`readonly` fail-safe preset.** `default: "deny"` plus an allow list of six
+- **`readonly` fail-safe preset.** `default: "deny"` plus an allow list of eight
   pure-observation tools: `browser_snapshot`, `browser_take_screenshot`,
   `browser_console_messages`, `browser_network_requests`, `browser_page_errors`,
   and the proxy-side `aha_list_downloads` (names/sizes/times only — see
-  [Download awareness](#download-awareness)). Deliberately conservative —
+  [Download awareness](#download-awareness)), `aha_list_tasks` and
+  `aha_task_runs` (schedule and run-log observation — see
+  [Scheduled tasks](#scheduled-tasks)). Deliberately conservative —
   anything not listed is denied; extend via a custom policy file rather than
   trusting a longer built-in list.
 - **URL host guards.** `urlHosts.block` / `urlHosts.allow` apply to every URL found

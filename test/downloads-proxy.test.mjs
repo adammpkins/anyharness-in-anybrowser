@@ -136,7 +136,9 @@ test('tools/list exposes aha_list_downloads alongside the daemon tools', async (
     assert.ok(tool, 'aha_list_downloads is listed');
     assert.deepEqual(tool.inputSchema, { type: 'object', properties: {}, additionalProperties: false });
     assert.match(tool.description, /download/i);
-    assert.equal(result.tools.length, TOOLS.length + 1, 'exactly one proxy-added tool');
+    // The proxy appends three observation tools (aha_list_downloads plus
+    // aha_list_tasks / aha_task_runs — see test/tasks-proxy.test.mjs).
+    assert.equal(result.tools.length, TOOLS.length + 3, 'exactly three proxy-added tools');
   } finally {
     await p.kill();
   }

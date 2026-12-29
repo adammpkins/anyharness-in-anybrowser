@@ -51,6 +51,22 @@ production use of the extension bridge, and what the trust layer does not cover 
 - **Notification content is plain local text.** It carries the same sanitized
   preview as the journal — nothing new leaves the machine, and the toast never
   affects the decision.
+- **Schedule times are machine-local wall-clock.** The schedule file has no
+  timezone field — `daily 06:30` means 6:30 wherever the daemon happens to be
+  running. Move the daemon between time zones and the schedule moves with it.
+- **Past `at` one-shots are skipped, never fired late.** A one-shot whose
+  moment passed while the daemon was down is dropped at startup; it was tied
+  to a specific moment, and a belated run would usually be wrong.
+- **A hung scheduled step blocks the shared page queue.** `timeoutSec`
+  abandons the *wait* for a run, not the underlying call — a step that hangs
+  inside the browser keeps occupying the serialized queue until it returns on
+  its own, and agent traffic waits behind it.
+- **Agents cannot create or modify scheduled tasks in v1.** The owner edits
+  the schedule file (hot reload picks the change up within ~10 s); the proxy
+  tools are observation-only. Deliberate boundary, not an oversight.
+- **The task run log is capped.** It lives next to the schedule file
+  (`<file>.runs.jsonl`) and is rewritten keeping the last 200 lines once it
+  exceeds 500 — long-running daemons show recent history, not the whole past.
 
 ## Field notes (production use of the extension bridge)
 

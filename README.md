@@ -117,7 +117,7 @@ That's it. Next session, next harness — same tab.
 | Binary | What it is | Talks to |
 | --- | --- | --- |
 | `aha-daemon` | Long-lived process that spawns the official `@playwright/mcp` server (pinned `0.0.83`), keeps one connection alive, and serves a small localhost HTTP API | Your browser — via the Playwright MCP extension, or a browser it launches itself |
-| `aha-mcp` | Thin stdio MCP server any harness can attach to; proxies the daemon's `/tools` + `/call` (no browser logic), plus its own `aha_list_downloads` tool backed by the daemon's `GET /downloads` | The daemon, over HTTP |
+| `aha-mcp` | Thin stdio MCP server any harness can attach to; proxies the daemon's `/tools` + `/call` (no browser logic), plus its own read-only observation tools `aha_list_downloads`, `aha_list_tasks` and `aha_task_runs`, backed by the daemon's `GET /downloads`, `GET /tasks` and `GET /tasks/runs` | The daemon, over HTTP |
 | `aha-run` | Batch runner: executes a JSON ops file of tool calls, sequentially, with retries | The daemon, over HTTP |
 
 ## Environment variables
@@ -131,6 +131,7 @@ That's it. Next session, next harness — same tab.
 | `AHA_BROWSER` | `chrome` | Browser name for local mode (passed to `--browser`) | `aha-daemon` |
 | `AHA_HEADLESS` | off | Set to `1` to add `--headless` (local mode only) | `aha-daemon` |
 | `AHA_DOWNLOAD_DIR` | off | Directory to watch for finished downloads; off unless set (never created) | `aha-daemon` |
+| `AHA_SCHEDULE_FILE` | off | Owner-authored JSON schedule file driving recurring/one-shot browser actions on the daemon; off unless set (never created) — see [capabilities](docs/capabilities.md#scheduled-tasks) | `aha-daemon` |
 | `AHA_DAEMON_URL` | `http://127.0.0.1:7788` | Where clients find the daemon | `aha-mcp`, `aha-run` |
 | `AHA_POLICY` | `full` | `full` = allow everything; `readonly` = only the observation tools; `interactive` = hold every call for a human approval; any other value = path to a JSON policy file (see Guardrails) | `aha-mcp` |
 | `AHA_JOURNAL` | off | Path for the JSONL session journal — one sanitized line per tool call; off unless set | `aha-mcp` |
@@ -144,7 +145,8 @@ That's it. Next session, next harness — same tab.
 
 `aha-mcp` checks a static policy before any call reaches the daemon — denials
 never touch your browser. `AHA_POLICY=readonly` allows only the observation
-tools (including `aha_list_downloads`, the proxy-side download listing);
+tools (including the proxy-side `aha_list_downloads`, `aha_list_tasks` and
+`aha_task_runs` — all pure observation, none of them can act on the browser);
 `interactive` holds every call for a human approval (MCP elicitation, or the
 local endpoint when `AHA_ASK_PORT` is set); `AHA_JOURNAL=path` logs each call
 sanitized. Per-origin grants in a custom policy auto-approve ask verdicts while

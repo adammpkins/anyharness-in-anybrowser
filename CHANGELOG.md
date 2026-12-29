@@ -2,6 +2,55 @@
 
 ## Unreleased
 
+- Scheduled tasks: `aha-daemon` can run owner-authored browser actions on a
+  clock — `AHA_SCHEDULE_FILE` (opt-in; off unless set, never created; a
+  missing or invalid file warns and disables the feature, never crashes).
+  The file is `{ "version": 1, "tasks": [ … ] }`; each task carries a unique
+  `id`, 1–10 sequential `{ "tool", "args"? }` steps, and exactly one schedule
+  form: `at` (full local date-time one-shot), `every` (integer seconds ≥ 10)
+  or `daily` (`HH:MM`, optional `days` filter) — machine-local wall-clock, no
+  cron. Steps run through the daemon's serialized call queue, stop at the
+  first failing step, and carry a whole-run `timeoutSec` (default 120, max
+  3600) that abandons the wait, not the call. Catch-up: one immediate run per
+  overdue `every`/`daily` task at daemon start; past `at` one-shots are
+  skipped, never fired late. Hot reload on file mtime change (~10 s
+  granularity): a valid edit re-arms the schedule, a bad one warns once per
+  distinct bad mtime and keeps the old schedule. Run log: JSONL at
+  `<schedule file> + '.runs.jsonl'`, one line per run
+  (`{ ts, taskId, trigger, status, durationMs, steps }`), rewritten keeping
+  the last 200 lines beyond 500. New endpoints `GET /tasks` and
+  `GET /tasks/runs?task=&limit=` (both `503` with a hint when the feature is
+  off; unknown task id → `404`; limit default 20, max 100, newest first).
+  Trust model: the schedule file is owner-trusted configuration — it executes
+  directly on the browser lane, outside the agent-facing policy gate; agents
+  observe but cannot mutate. `aha-mcp` adds two read-only proxy tools,
+  `aha_list_tasks` and `aha_task_runs` (`task`/`limit`), both on the readonly
+  allow list (six → eight), journaled with args as given; the ready banner
+  now reads `proxying N daemon tools (+ aha_list_downloads, aha_list_tasks,
+  aha_task_runs) from …`. New pure module `src/schedule.mjs`
+  (`parseScheduleFile`, `startupState`, `nextFireAfterRun`,
+  `describeSchedule`, `createSchedulerCore` — no fs, timers, or SDK).
+  `scripts/mock-daemon.mjs` gains `server.tasksEnabled` / `server.tasks` /
+  `server.taskRuns` knobs mirroring the contract.
+- Tests: `test/schedule.test.mjs` (50 unit tests: strict parsing, schedule
+  math — timezone-independent local Date components and relative bounds —
+  and the scheduler core's catch-up/one-shot/disabled/serialization/reload
+  semantics with injected time and exec) plus `test/tasks-proxy.test.mjs`
+  (integration: tools/list visibility + exact schemas, the 503-when-disabled
+  actionable hint with `POST /call` untouched, task-list and run-log
+  formatting, `?task=`/`?limit=` handling, unknown-id 404, journal args as
+  given, readonly preset allowance and explicit-deny blocking). Existing-test
+  edits: `test/mcp-proxy.test.mjs` (tools/list count `+1` → `+3`, anchored
+  banner regex → the new phrase) and `test/downloads-proxy.test.mjs`
+  (tools/list count `+1` → `+3`).
+- Docs: README (env row, proxy row, guardrails note), capabilities
+  ("Scheduled tasks", readonly preset count six → eight), limitations
+  (local wall-clock times, skipped past one-shots, hung-step queue blocking,
+  no agent-side mutation in v1, capped run log), examples ("Running a
+  morning check"), architecture.md endpoint table refresh (`/page-state` and
+  `/downloads` from earlier phases were missing; now includes `/tasks` +
+  `/tasks/runs`).
+
 - `aha-mcp` opt-in OS notifications for pending approvals: `AHA_NOTIFY=on`
   (default off; `on|1|true` accepted) makes the proxy pop an OS toast each
   time a call is held for a human decision — right before the elicitation
